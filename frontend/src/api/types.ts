@@ -16,6 +16,9 @@ export interface HealthResponse {
   // 2026-08-21 (prompts/2026-08-21-pause-for-duration.md): the absolute ISO-8601 UTC deadline
   // a timed pause resumes at, or `null` for an indefinite pause (or no pause at all).
   queue_paused_until: string | null
+  // Audit batch C3: set while stored "Extra lftp settings" lines are being ignored (transfers
+  // are NOT held) -- a count and the first offending line (`LftpSettingsBanner`).
+  lftp_settings_ignored: string | null
   // 2026-08-16 (docs/decisions.md): baked at image build time, `null` for every build that
   // never baked them (local dev, compose dev stack, a manual `docker build` with no
   // `--build-arg`) -- see `lib/versionBadge.ts` for how the nav's version readout uses them.
@@ -229,6 +232,428 @@ export interface ArrPollSettingsOut {
 
 export type ArrPollSettingsIn = ArrPollSettingsOut
 
+// --- Settings -> Clients (migration 027, docs/download-client-framework-spec.md, stage 1b
+// of #18) --------------------------------------------------------------------------------
+//
+// Mirrors `backend/lftpweb/models.py`'s `ClientConfigFieldOut`/`ClientTypeOut`/
+// `DownloadClient*`. Unlike `ArrInstanceIn`'s fixed `base_url`/`api_key` pair, each connector
+// declares its own connection-form schema (spec §8.1) -- `ClientConfigFieldOut.kind` is what
+// lets `ClientsTab.tsx` render one generic form for every registered connector, with no
+// `if client_type === "sabnzbd"` anywhere in this codebase (spec §4.4/§5.1).
+
+export interface ClientConfigFieldOut {
+  key: string
+  label: string
+  kind: 'str' | 'int' | 'bool' | 'secret'
+  required: boolean
+  default: unknown
+  help_text: string | null
+}
+
+/** Display grouping only (spec §5.1) -- groups the type picker, and picks nothing else. Never
+ * read anywhere as a behavioural branch.
+ */
+export type ClientFamily = 'usenet' | 'torrent'
+
+export interface ClientTypeOut {
+  client_type: string
+  family: ClientFamily
+  config_schema: ClientConfigFieldOut[]
+}
+
+/** The role a base path plays (spec §8.2 correction, migration 028, 2026-08-22) -- not
+ * cosmetic, it decides what deleting there means: freeing a `content` root that is hardlinked
+ * from a seeding torrent frees nothing; freeing a `working` root frees the space and kills the
+ * seed. `unknown` is the honest default for a connector that can't say, or a manually-added
+ * path no one has classified.
+ */
+export type BasePathKind = 'content' | 'working' | 'unknown'
+
+/** One base path to save. Base paths are **detected from the client and SSH-verified, not
+ * typed in** (spec §8.2 correction) -- `path` is the SSH-visible path lftpweb actually scans
+ * and deletes within (the §10.2 containment boundary); `client_path` records the client's own
+ * reported path only when it differs (mirrors `path_queue.arr_visible_path`, migration 018,
+ * inverted), purely for display/diagnosis. `source` distinguishes a detected proposal the user
+ * confirmed from a manually-typed escape-hatch row, so re-running detection can leave both
+ * alone.
+ */
+export interface DownloadClientBasePathIn {
+  path: string
+  kind: BasePathKind
+  client_path: string | null
+  source: 'detected' | 'manual'
+}
+
+export interface DownloadClientBasePathOut extends DownloadClientBasePathIn {
+  id: number
+}
+
+/** One entry in `DownloadClientTestResponse.detected_base_paths` -- what the connector's own
+ * `list_base_paths` reported, and whether lftpweb can see it at the same path over SSH.
+ * **Detection proposes; it never saves** -- turning one of these into a
+ * `DownloadClientBasePathIn` (accepting it, or supplying the SSH-visible path for a
+ * `not_found` one) is a separate, explicit action in `ClientsTab.tsx`.
+ */
+export interface DetectedBasePathOut {
+  client_path: string
+  kind: BasePathKind
+  /** `verified` -- lftpweb sees it at the same path. `not_found` -- the seedbox clearly
+   * reports it missing: the namespace mismatch, detected rather than asked about; supply the
+   * SSH-visible equivalent. `unverified` -- the stat failed for any other reason (permission,
+   * protocol, no SSH connection to try). **`not_found` and `unverified` are deliberately
+   * distinct** -- never render an `unverified` path as if it were known to be wrong.
+   */
+  state: 'verified' | 'not_found' | 'unverified'
+  /** The SSH-home expansion of a `~`/relative `client_path`, pre-filled as a suggestion in the
+   * `not_found`/`unverified` box below -- never applied automatically (finding #1, 2026-08-23:
+   * "give an option in the box with a note ... it appears your ~ path pwd is xxx"). `null` for
+   * an already-absolute `client_path`, or when nothing honest could be offered.
+   */
+  resolved_candidate: string | null
+}
+
+export interface DownloadClientCategoryIn {
+  category: string
+  // `null` = not bound to a queue -- either undecided or explicitly excluded, see `excluded`
+  // below for which (spec §8.3, three-state as of migration 031).
+  queue_id: number | null
+  // Migration 030 (round 4, 2026-08-23) -- mirrors `DownloadClientBasePathIn.source` exactly:
+  // whether this row was produced by detection/path-arithmetic (`'client'`) or typed by hand via
+  // the "Add category" escape hatch (`'manual'`) -- rTorrent's `list_categories` is DERIVED and
+  // can only report labels currently in use, so a category that will exist later can never be
+  // detected on its own.
+  source: 'client' | 'manual'
+  /** Migration 031 (finding #15, 2026-08-23,
+   * prompts/2026-08-23-category-tristate-and-exclusion.md): "not used by this instance," saved
+   * explicitly rather than inferred from `queue_id` being empty. A category is now three-state
+   * (bound / excluded / undecided) rather than two -- before this, "deliberately not used" and
+   * "never looked at" were the same on-disk state, so a user who dismissed a category got nagged
+   * about it forever with no way to record the decision. **This is a safety boundary, not just a
+   * UI preference** (finding #16): `core/disk_review.py` resolves an excluded category into an
+   * excluded path wherever it can, and fails closed (suppresses debris for the client's entire
+   * base path) wherever it can't. Mutually exclusive with `queue_id` -- the backend rejects a row
+   * that sets both.
+   */
+  excluded: boolean
+}
+
+export interface DownloadClientCategoryOut extends DownloadClientCategoryIn {
+  id: number
+  /** Migration 032 (2026-08-23, prompts/2026-08-23-auto-add-categories-default-excluded.md):
+   * when this category was first automatically recorded (a poll pass or a Test, never a manual
+   * save) -- `null` for anything that predates this migration, was typed by hand, or survived a
+   * Settings save (a pre-existing row's own value carries forward; a save's brand-new row gets
+   * `null`, since the user just typed it themselves). `lib/clientCategoryInference.ts.
+   * newCategoryCount` compares this against `DownloadClientOut.categories_acknowledged_at` for
+   * the "N new since you last looked" signal.
+   */
+  first_seen_at: string | null
+}
+
+/** One path (or sub-path) never scanned, never proposed as debris, and never inside a future
+ * delete's containment boundary, on this client's behalf (migration 031, finding #16). **The
+ * enforceable primitive** -- an excluded *category* is only ever a convenience that resolves
+ * into a path like this one at scan time; this is the direct, always-available expression of
+ * "this tree belongs to the other lftpweb instance sharing this seedbox," and the only thing
+ * that works when a client's category has no relationship to any path at all (rTorrent).
+ */
+export interface DownloadClientExcludedPathIn {
+  path: string
+}
+
+export interface DownloadClientExcludedPathOut extends DownloadClientExcludedPathIn {
+  id: number
+}
+
+/** A create/update request body. `config` carries every key the selected type's own
+ * `config_schema` names, secret and non-secret alike -- the server splits it apart
+ * (`api/settings_clients.py`). Omitting every secret key on an update keeps the stored
+ * values, the same "unchanged must not mean cleared" rule `ArrInstanceIn.api_key` follows,
+ * generalized to however many secret keys a connector's schema declares (all-or-nothing: a
+ * request either resends every secret field it wants to keep, or none at all).
+ */
+export interface DownloadClientIn {
+  name: string
+  client_type: string
+  config: Record<string, unknown>
+  enabled: boolean
+  base_paths: DownloadClientBasePathIn[]
+  categories: DownloadClientCategoryIn[]
+  // Migration 031, finding #16 -- see `DownloadClientExcludedPathIn`'s own docstring.
+  excluded_paths: DownloadClientExcludedPathIn[]
+}
+
+/** Tri-state support level for one operation or field (spec §4.3) --
+ * `docs/download-client-api-survey.md` §4.1's conclusion. `note` carries a caveat that matters
+ * most for `derived`: the canonical case is rTorrent's seed time, wall-clock since completion
+ * rather than true accrued seed time, and the UI must say so wherever this is shown -- never
+ * render `native` and `derived` identically.
+ */
+export type Support = 'native' | 'derived' | 'none'
+
+export interface CapabilityOut {
+  support: Support
+  note: string | null
+}
+
+export interface CapabilitySetOut {
+  operations: Record<string, CapabilityOut>
+  fields: Record<string, CapabilityOut>
+}
+
+export interface DownloadClientOut {
+  id: number
+  name: string
+  client_type: string
+  // Non-secret config only -- never the secret sub-values, in any form.
+  config: Record<string, unknown>
+  has_secret: boolean
+  enabled: boolean
+  // The probed capability layer (spec §4.1). `null` = never successfully probed.
+  capabilities: CapabilitySetOut | null
+  capabilities_probed_at: string | null
+  version: string | null
+  base_paths: DownloadClientBasePathOut[]
+  categories: DownloadClientCategoryOut[]
+  // Migration 031, finding #16 -- see `DownloadClientExcludedPathIn`'s own docstring.
+  excluded_paths: DownloadClientExcludedPathOut[]
+  created_at: string
+  updated_at: string
+  /** The poller's own last-pass status (migration 029, finding #2, 2026-08-23) -- distinct from
+   * `has_secret`/`capabilities`/`version` above, which reflect the last manual **Test** click,
+   * not what `core.clientsync.ClientSyncScheduler`'s own background pass most recently found.
+   * All four `null` = never actually polled yet (a disabled instance, or one too new for the
+   * poller's next pass) -- never a false "healthy" default. `last_poll_message` is the failure's
+   * own wording ("rejected the configured credential", "unreachable", ...), `null` on success.
+   * `last_success_at` is independent of the other three -- it's the positive "has this instance
+   * ever worked" signal, so a currently-failing instance that worked yesterday still shows when.
+   */
+  last_poll_at: string | null
+  last_poll_ok: boolean | null
+  last_poll_message: string | null
+  last_success_at: string | null
+  /** Migration 030 (round 4, 2026-08-23) -- the last successful Test's own `detected_categories`,
+   * persisted alongside the instance rather than living only in the settings page's own
+   * in-memory `testResults[editingId]`, so re-opening a saved instance for edit in a fresh
+   * session shows what was last detected (with its age) instead of an empty "never tested" hint.
+   * Both `null` until the first successful Test; `[]` is a real, successful "reported none."
+   */
+  detected_categories: string[] | null
+  detected_categories_at: string | null
+  /** Migration 031 (Part 3, 2026-08-23) -- the poller's own OBSERVED attribution counts for this
+   * instance's most recent informative pass: `attribution_sample_size` is how many transfers had
+   * something to attribute at all, `attribution_matched_by_path` is how many of those needed no
+   * category mapping because their own path already matched a queue. Both `null` until the
+   * poller's first pass. `lib/clientAttribution.ts` turns these into the relevance copy shown
+   * next to the category mapping control -- computed from these two numbers alone, never from
+   * `client_type`.
+   */
+  attribution_sample_size: number | null
+  attribution_matched_by_path: number | null
+  /** Migration 032 (2026-08-23) -- the other half of the "new since you last looked" signal
+   * (`DownloadClientCategoryOut.first_seen_at`'s own docstring). `null` = never acknowledged, so
+   * every observed category with a `first_seen_at` counts as new. Stamped by
+   * `acknowledgeClientCategories`, fired the moment `ClientsTab.tsx` opens this instance for
+   * edit -- no separate button, no confirmation.
+   */
+  categories_acknowledged_at: string | null
+}
+
+/** `POST /api/settings/clients/{id}/test` -- `capabilities` always reflects whatever is now on
+ * file: unchanged on `ClientUnreachable`/`ClientError` (a transport failure changes no
+ * capability, spec §4.2), narrowed by exactly one key on `CapabilityUnavailable`, reset to the
+ * connector's static declaration on a fresh success. **Never blanked by a failed test** -- a
+ * previously probed set stays exactly as it was; only `ok`/`error_class`/`message` report the
+ * failure.
+ */
+export interface DownloadClientTestResponse {
+  ok: boolean
+  error_class: string | null
+  message: string
+  version: string | null
+  capabilities: CapabilitySetOut | null
+  // Only ever populated on a fresh success (spec §8.2 correction) -- `[]` on any failed test
+  // (detection never runs against a connector that couldn't be reached) and `[]` for a
+  // connector that doesn't declare `list_base_paths`, which is not an error either.
+  detected_base_paths: DetectedBasePathOut[]
+  // The client's own reported category names (spec §8.3, joined 2026-08-23) -- same "only on a
+  // fresh success" rule as `detected_base_paths`. Unlike a base path, a category has nothing to
+  // SSH-verify, so this is a bare name list rather than a per-entry state.
+  detected_categories: string[]
+}
+
+// --- The disk review scan (docs/download-client-framework-spec.md §11, stage 4 of #18) -----
+//
+// `POST /api/disk-review/scan` (`api/disk_review.py`, `core/disk_review.py`) -- review-only,
+// manual trigger, deletes nothing. `debris` is the only selectable pile; `seeding_estate` is
+// shown for visibility only (spec §11.1d). `link_paths` is every on-disk path sharing a
+// candidate's inode (including itself) when `nlink > 1` -- the frontend's own `freedBytes`
+// (`lib/diskReview.ts`) mirrors `core/disk_review.py.freed_bytes` exactly, so a partial
+// selection of a hardlinked pair never reports bytes that a delete wouldn't actually reclaim.
+//
+// 2026-08-24 (prompts/done/2026-08-24-disk-review-visibility-backend.md, spec §11.1e/§17.6) --
+// "exclusion is a delete-safety boundary, not a visibility boundary." `excluded_content` is a
+// new fourth pile, and `torrents`/`clients` are new response-level shapes the per-client table
+// (this task, prompts/done/2026-08-24-disk-review-table-frontend.md) sections and columns by --
+// `broken_seeds`/`DiskReviewBrokenSeedOut` are retired entirely, superseded by `torrents` rows
+// with `missing_on_disk=true`.
+
+export interface DiskReviewDebrisOut {
+  root: string
+  rel_path: string
+  abs_path: string
+  size: number
+  mtime: number
+  inode: number | null
+  nlink: number | null
+  link_paths: string[]
+}
+
+export interface DiskReviewSeedingEstateOut {
+  root: string
+  rel_path: string
+  abs_path: string
+  size: number
+  claimed_by_client_id: number
+  claimed_by_client_name: string
+  // The claim's own torrent identity (finding #7, 2026-08-23) -- two files sharing a torrent's
+  // inode (the seeding-directory copy and its completed-folder hardlink) carry the identical
+  // triple, which is what `lib/diskReview.ts.groupSeedingEstateByTorrent` groups by. Display-only
+  // -- `core/disk_review.py.reconcile()` itself is unchanged, still per-file.
+  claimed_transfer_id: string
+  claimed_transfer_name: string
+  claimed_content_path: string
+  // 2026-08-24 -- migration 031's three-state category, copied onto the claim purely for display
+  // (`'bound' | 'excluded' | 'undecided'`, kept as `string` since this mirrors the backend's own
+  // `Literal` alias rather than re-declaring it as a union here). A row tagged `'excluded'`
+  // appearing in this array (rather than being hidden) is the point of this task's backend half,
+  // not a bug -- see `DiskReviewScanResponse`'s own comment.
+  attribution: string
+  // `${claimed_by_client_id}:${claimed_transfer_id}` -- joins a file row to its own summary row
+  // in `DiskReviewScanResponse.torrents` without a second fetch. Matches `DiskReviewTorrentOut.
+  // claim_key` exactly.
+  claim_key: string
+}
+
+/** The fourth pile, 2026-08-24 (spec §11.1e/§17.6) -- one on-disk file under an excluded path
+ * with no claim currently covering it right now (the other lftpweb instance's client dropped its
+ * history entry, or the torrent was removed, while the bytes are still sitting there). Never
+ * selectable, never debris, never counted toward a reclaim total -- `excluded_path` names which
+ * excluded root matched, so its absence from every other pile is explained, not merely felt.
+ */
+export interface DiskReviewExcludedContentOut {
+  root: string
+  rel_path: string
+  abs_path: string
+  size: number
+  excluded_path: string
+  link_paths: string[]
+}
+
+export interface DiskReviewSkippedBasePathOut {
+  root: string
+  reason: string
+}
+
+// The third pile (finding #17, 2026-08-23) -- a genuinely unclaimed file under a root where some
+// client's excluded category could not be resolved to a path. Shown, not counted -- replaces the
+// earlier bare-count `DiskReviewSuppressedDebrisOut`. Same shape as DiskReviewDebrisOut plus
+// `reason`, so it groups and reclaim-totals the same way (lib/diskReview.ts), but it is never
+// selectable through the ordinary debris flow. See core.disk_review.UnclaimedItem's own
+// docstring for why a file claimed by an excluded category never appears here (or anywhere).
+export interface DiskReviewUnclaimedOut extends DiskReviewDebrisOut {
+  reason: string
+}
+
+/** One row per claim, 2026-08-24 (spec §11.1e/§17.6) -- supersedes the retired
+ * `DiskReviewBrokenSeedOut`/`broken_seeds` entirely (a broken seed is exactly
+ * `missing_on_disk=true` here). `size_bytes`/`uploaded_bytes`/`ratio`/`seed_time_s` are `null`
+ * rather than `0` whenever the reporting client doesn't declare the equivalent field capability
+ * (every SABnzbd row's `ratio`/`uploaded_bytes`/`seed_time_s`, per `USENET_BASELINE`) -- see
+ * `lib/diskReviewSort.ts.visibleTorrentColumns`, the one place that turns a client's declared
+ * capabilities into which of those three columns render at all, never a `client_type` check.
+ * `file_count`/`size_on_disk` are `null` (not `0`) whenever the claim's own root was never
+ * walked, or the claim reported no `content_path` at all -- absent information is not a verdict.
+ * `missing_on_disk=true, file_count=0` is the one case that *is* a real, walked, empty zero.
+ */
+export interface DiskReviewTorrentOut {
+  client_id: number
+  transfer_id: string
+  transfer_name: string
+  content_path: string | null
+  category: string | null
+  attribution: string
+  size_bytes: number | null
+  uploaded_bytes: number | null
+  ratio: number | null
+  seed_time_s: number | null
+  added_at: string | null
+  raw_status: string | null
+  phase: string | null
+  file_count: number | null
+  size_on_disk: number | null
+  missing_on_disk: boolean
+  claim_key: string
+}
+
+export interface DiskReviewClientFailureOut {
+  client_id: number
+  client_name: string
+  reason: string
+}
+
+/** One row per **enabled** `download_client` instance, 2026-08-24 (spec §11.1e/§17.6) -- the
+ * roster `DiskReviewPage.tsx` sections the torrent table by. `capabilities` is a flat
+ * `Field name -> support level` mapping (`'native' | 'derived' | 'none'`), the same flattened
+ * shape `core.disk_review.ClientSummary`'s own docstring explains -- deliberately not the typed
+ * `CapabilitySetOut` used elsewhere on the wire, because the only decision this page makes from
+ * it is "does this client declare `ratio`/`uploaded_bytes`/`seed_time_s`" (spec §17.2's "the UI
+ * is driven by the declaration, never by the client's name" -- `client_type` below is display
+ * metadata only, read by nothing that decides what renders). Empty for a client never
+ * successfully probed.
+ */
+export interface DiskReviewClientOut {
+  client_id: number
+  name: string
+  client_type: string
+  reachable: boolean
+  failure_reason: string | null
+  capabilities: Record<string, string>
+}
+
+/** The whole scan result. `debris` is the only selectable pile; `seeding_estate` is shown for
+ * visibility only, `unclaimed` (finding #17) is shown but gated off the ordinary
+ * select-and-remove flow, and `excluded_content` (2026-08-24) is shown but never selectable
+ * either -- see each pile's own `*Out` docstring.
+ *
+ * **2026-08-24 -- the governing principle this whole shape follows: exclusion is a delete-safety
+ * boundary, not a visibility boundary.** A claim whose category is marked "not used by this
+ * instance" is no longer dropped before it can appear anywhere; its files show up in
+ * `seeding_estate` tagged `attribution: 'excluded'`, and its own row in `torrents` can be
+ * reported `missing_on_disk` like any other claim. None of this touches what may ever be
+ * deleted.
+ */
+export interface DiskReviewScanResponse {
+  debris: DiskReviewDebrisOut[]
+  seeding_estate: DiskReviewSeedingEstateOut[]
+  skipped_base_paths: DiskReviewSkippedBasePathOut[]
+  // 2026-08-23, finding #17 -- shown as its own pile, not selectable through the ordinary debris
+  // flow. See DiskReviewUnclaimedOut's own comment for how this differs from skipped_base_paths.
+  unclaimed: DiskReviewUnclaimedOut[]
+  // The fourth pile, 2026-08-24 -- see DiskReviewExcludedContentOut's own comment.
+  excluded_content: DiskReviewExcludedContentOut[]
+  // One row per claim, 2026-08-24 -- see DiskReviewTorrentOut's own comment. Supersedes the
+  // retired `broken_seeds` field entirely.
+  torrents: DiskReviewTorrentOut[]
+  // The per-client roster, 2026-08-24 -- see DiskReviewClientOut's own comment. This is what
+  // DiskReviewPage.tsx sections the torrent table by -- there is exactly one seedbox host in
+  // this product today (core/engine.py.load_host_config is "single, v1"), so the client is the
+  // only grouping axis worth building.
+  clients: DiskReviewClientOut[]
+  client_failures: DiskReviewClientFailureOut[]
+  scanned_at: string
+}
+
 // --- Settings -> Post-processing (phase 5, DESIGN.md §6) -------------------------------
 
 export interface PostprocessSettingsOut {
@@ -250,6 +675,11 @@ export type PostprocessSettingsIn = PostprocessSettingsOut
 
 export interface SettleSettingsOut {
   enabled: boolean
+  // Stage 2b of #18 (prompts/2026-08-23-settle-gate-skip.md), reworked 2026-08-29
+  // (prompts/done/2026-08-29-settle-verify-under-existing-toggle.md) -- see
+  // core/settle.py.SettleSettings.client_skip_enabled's own docstring for why this now defaults
+  // true independently of `enabled`.
+  client_skip_enabled: boolean
   // Read-only -- core/settle.py.REQUIRED_SETTLE_SCANS / SETTLE_MIN_AGE_S. Not settable from
   // this API; surfaced only so the Settings page can explain what the gate requires without
   // hardcoding numbers that could drift from the backend's own constants.
@@ -257,9 +687,13 @@ export interface SettleSettingsOut {
   min_age_s: number
 }
 
-// Only `enabled` is writable -- `required_scans`/`min_age_s` are informational.
+// `enabled`/`client_skip_enabled` are writable; `required_scans`/`min_age_s` are informational.
+// The backend PUT merges over the stored value for whichever of these two a request omits
+// (`api/settings_postprocess.py.put_settle_settings`), so a caller sending only one field never
+// resets the other.
 export interface SettleSettingsIn {
-  enabled: boolean
+  enabled?: boolean
+  client_skip_enabled?: boolean
 }
 
 // --- Settings -> the removal grace period (core/mount_sentinel.py, DESIGN.md §7.3) -----
@@ -482,6 +916,18 @@ export interface FileNode {
   // degrades an unrecognized one to the neutral icon rather than rendering nothing.
   arr_status: string | null
   arr_status_at: string | null
+  // Which download client fetched this item (2026-08-30, prompts/2026-08-30-client-chip-on-
+  // files-tree.md, migration 033): `download_client.name`/`client_type`, joined via `item.
+  // download_client_id` the same way `arr_status` above joins `arr_instance` -- the identical
+  // `client_instance_name`/`client_instance_kind` field names `JobOut`/`HistoryJobOut` already
+  // carry for the Transfers/History row chip (`components/LifecycleIcons.tsx.ClientBrandMark`).
+  // Unlike `arr_status`, this arrives per-item straight off this node -- there is no queue-level
+  // resolution step the way the *arr *kind* needs (`FileTree.tsx`'s own `ArrRowChip` call site
+  // comment explains why that one is different). null for both whenever this item has no
+  // recorded client: every item downloaded before migration 033 shipped, or one the poller
+  // hasn't matched a transfer's own path to yet.
+  client_instance_name: string | null
+  client_instance_kind: string | null
   facets: LifecycleFacets
 }
 
@@ -651,6 +1097,18 @@ export interface JobOut {
   // `FileNode.arr_status`'s own comment gives -- an unrecognized value degrades to a text chip
   // rather than being rejected at the type level.
   arr_instance_kind: string | null
+  // 2026-08-30 (prompts/2026-08-30-downloader-icon-on-rows.md, migration 033): the download-
+  // client instance that fetched this item, resolved server-side via `item.download_client_id ->
+  // download_client.name`/`client_type` -- the identical shape `arr_instance_name`/
+  // `arr_instance_kind` just above already have. `null` whenever this item has no recorded
+  // client: every item downloaded before migration 033 shipped (forward-only, no backfill --
+  // docs/decisions.md), or one the poller hasn't matched a transfer's own reported path to yet.
+  // `client_instance_kind` is the connector registry key ('sabnzbd' | 'rtorrent' today) --
+  // `components/LifecycleIcons.tsx.ClientBrandMark`'s own display switch, kept as `string | null`
+  // rather than a literal union for the identical "an unrecognized value degrades gracefully"
+  // reason `arr_instance_kind` above documents.
+  client_instance_name: string | null
+  client_instance_kind: string | null
   // **Which box this row belongs in** (2026-08-20, docs/transfers-redesign-spec.md §3.2's
   // pipeline-completion rule) -- `true` = Active/pending, `false` = Complete. Computed
   // server-side by `core/pipeline_flight.py`, the same expression `GET /api/jobs/complete`
@@ -693,6 +1151,19 @@ export interface JobsResponse {
  * makes that structural" is exactly why nothing here invites a per-row control that would need
  * one.
  */
+/** One upstream's own pre-merge view of a row (finding #3, 2026-08-23) -- mirrors the backend's
+ * `PreflightContributorOut` field for field. Read-only provenance, never itself branched on
+ * beyond picking a badge/detail block to render (`lib/preflight.ts`).
+ */
+export interface PreflightContributorOut {
+  source: string
+  source_label: string
+  source_kind: string | null
+  status_label: string | null
+  size_bytes: number | null
+  size_remaining_bytes: number | null
+}
+
 export interface PreflightRowOut {
   source: string
   queue_id: number
@@ -731,6 +1202,12 @@ export interface PreflightRowOut {
   // R-icon tooltip already share, rather than a third copy of that wording.
   wait_scans: number | null
   wait_since: string | null
+  // Both contributors' own pre-merge view for a row deduped across the *arr and a download
+  // client (finding #3, 2026-08-23) -- `[]` for a row from a single source (exactly one badge,
+  // no empty second slot); exactly two entries, *arr then client, for a merged one. Every field
+  // above this line already reflects the §9.2-precedence winner; this is the losing side's own
+  // reading, kept for the row's badges and its expand.
+  contributors: PreflightContributorOut[]
 }
 
 /** One line of the Preflight box's mount-gate banner (2026-08-20,
@@ -744,17 +1221,79 @@ export interface PreflightGatedQueueOut {
   reason: string
 }
 
+/** One line of the Preflight box's "this client reports items, none attributable" banner
+ * (finding #2, 2026-08-23, prompts/2026-08-23-tilde-and-visibility.md) -- the mount-gate
+ * banner's own shape, applied to a different silent drop: a configured, authenticating, enabled
+ * download-client instance whose category -> queue mapping doesn't cover what it's currently
+ * reporting. `count` is never `0` -- a quiet, fully-attributed client has nothing to say here,
+ * so it simply isn't in the list. `client_id` (finding #13, 2026-08-23) lets the banner deep-link
+ * straight to this specific instance in Settings -> Clients (`lib/clientEditLink.ts`) rather than
+ * naming a settings path for the user to navigate by hand.
+ */
+export interface PreflightUnattributedClientOut {
+  client_id: number
+  client_name: string
+  count: number
+  /** Widened round 4 (2026-08-23, live evidence): `count` alone told a user *that* a client had
+   * unattributable items, never *which* categories to go map -- a client that already had
+   * `ar-tv` mapped left the user guessing what else needed one. Distinct, sorted category names
+   * seen among this pass's unattributable items, **excluding** "no category at all" -- that's
+   * `no_category_count`'s own job below, a different problem with a different fix.
+   */
+  categories: string[]
+  /** Count of unattributable items that carried no category at all -- "this client isn't
+   * labelling its downloads" is a different problem than "map this category," and conflating the
+   * two would send a user chasing a mapping that was never the issue.
+   */
+  no_category_count: number
+}
+
+/** One line of the Preflight box's "connected, but contributing nothing" banner (this task,
+ * prompts/done/2026-08-31-surface-inert-download-clients.md; the incident is `docs/decisions.md`'s
+ * 2026-08-31 entry and `docs/download-client-framework-spec.md` §8.3's round 7 correction). Round
+ * 7 named a failure mode that announces itself nowhere: an enabled client can poll perfectly
+ * (`last_poll_ok: true`, every field `native`) while every one of its categories is
+ * `excluded: true, queue_id: null` (migration 032's own default for a newly observed category),
+ * contributing zero Preflight rows, zero pause state, zero row icon -- and `unattributed_clients`
+ * above stays silent for exactly this state by design (that field's own 2026-08-23 fix, correct
+ * for a second lftpweb instance's own categories on a shared seedbox, indistinguishable from this
+ * instance's own categories simply never having been bound).
+ *
+ * **Reported by the backend using the identical predicate `source_configured`'s client half
+ * already uses** (`api/jobs.py.get_preflight`'s own docstring) -- every enabled client instance
+ * absent from that predicate's result, never a second hand-written "is this client usable" rule.
+ * A client with *some* bindings (even if every other category is excluded) is the §17.7 safety
+ * boundary working as designed and never appears here -- see `PreflightUnboundClientOut`'s own
+ * Python docstring for the full reasoning and the invariant test that keeps this promise honest.
+ */
+export interface PreflightUnboundClientOut {
+  client_id: number
+  client_name: string
+  /** How many categories this instance has ever observed (poll or Test), `0` if it has never
+   * observed one at all -- distinct from `excluded_count`, which is always `<= category_count`.
+   */
+  category_count: number
+  /** Of `category_count`, how many are recorded `excluded`. `excluded_count === category_count`
+   * (with `category_count > 0`) is the exact shape spec §8.3 round 7's own incident measured
+   * live: "4 categories observed, all excluded."
+   */
+  excluded_count: number
+}
+
 /** `source_configured=false` (with `rows` always empty in that case) means "no row source is
  * configured at all" -- `components/PreflightBox.tsx` hides the row list for that case rather
  * than showing an empty "Nothing in preflight" that would be meaningless for a user with nothing
- * configured. `gated_queues` is independent of `source_configured` -- the mount gate can block a
- * queue whether or not either row source is configured, so the box itself renders whenever
- * *either* has something to say.
+ * configured. `gated_queues`/`unattributed_clients`/`unbound_clients` are all independent of
+ * `source_configured` -- the mount gate, an unattributable client, and a client with nothing
+ * bound can each have something to say whether or not either row source is configured, so the box
+ * itself renders whenever *any* of the four does.
  */
 export interface PreflightResponse {
   source_configured: boolean
   rows: PreflightRowOut[]
   gated_queues: PreflightGatedQueueOut[]
+  unattributed_clients: PreflightUnattributedClientOut[]
+  unbound_clients: PreflightUnboundClientOut[]
 }
 
 /** `GET /api/jobs/complete` (2026-08-19, docs/transfers-redesign-spec.md §3.2, phase 1 stage
@@ -922,6 +1461,13 @@ export interface HistoryJobOut {
   arr_status_at: string | null
   arr_instance_name: string | null
   arr_instance_kind: string | null
+  // 2026-08-30 (prompts/2026-08-30-downloader-icon-on-rows.md, migration 033) -- the same
+  // `item.download_client_id -> download_client.name`/`client_type` join `JobOut` carries, joined
+  // here the identical way `arr_instance_name`/`arr_instance_kind` above are. `null` whenever this
+  // item has no recorded client (forward-only migration, no backfill -- see `JobOut`'s own
+  // comment).
+  client_instance_name: string | null
+  client_instance_kind: string | null
 }
 
 /** One queue's honest aggregate over the whole filtered set, not just the loaded page
@@ -1156,6 +1702,9 @@ export interface AuthSettingsIn {
   proxy_trusted_cidrs: string[]
   username?: string | null
   new_password?: string | null
+  // Required by the server when a password already protects the instance and this request
+  // replaces it or leaves `password` mode (audit C5, F14).
+  current_password?: string | null
 }
 
 export interface ChangePasswordIn {
@@ -1178,6 +1727,8 @@ export interface AuthSessionOut {
   // Present only when authenticated via a password-mode session — attached as
   // `X-CSRF-Token` on every mutating request afterwards.
   csrf_token: string | null
+  // Audit batch C3: whether `LFTPWEB_ALLOWED_HOSTS` is set (DNS-rebinding protection on).
+  allowed_hosts_set: boolean
 }
 
 export interface ApiKeyOut {

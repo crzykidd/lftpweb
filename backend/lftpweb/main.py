@@ -15,19 +15,27 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from lftpweb import __version__
 from lftpweb.api import auth as auth_api
 from lftpweb.api import backup as backup_api
-from lftpweb.api import browse, files, health, history, jobs, logs, stats, ws
+from lftpweb.api import browse, disk_review, files, health, history, jobs, logs, stats, ws
 from lftpweb.api import metrics as metrics_api
-from lftpweb.api import settings_arr, settings_host, settings_postprocess, settings_queues
+from lftpweb.api import (
+    settings_arr,
+    settings_clients,
+    settings_host,
+    settings_postprocess,
+    settings_queues,
+)
 from lftpweb.api import support_bundle
 from lftpweb.config import settings
-from lftpweb.core import auth
+from lftpweb.core import auth, netguard
 from lftpweb.core.arrsync import ArrSyncScheduler
 from lftpweb.core.autoqueue import AutoQueue
 from lftpweb.core.backup import BackupScheduler
+from lftpweb.core.clientsync import ClientSyncScheduler
 from lftpweb.core.local_delete import DeleteInFlight, RetentionScheduler
 from lftpweb.core.metrics import MetricsRetentionScheduler
 from lftpweb.core.engine import Engine, load_host_config
@@ -36,7 +44,12 @@ from lftpweb.core.postprocess import PostprocessPipeline
 from lftpweb.core.queue import TransferQueue
 from lftpweb.db import connect, migrate
 from lftpweb.logsetup import setup_logging
-from lftpweb.middleware import AuthMiddleware, SecurityHeadersMiddleware
+from lftpweb.middleware import (
+    AuthMiddleware,
+    RequestGuardMiddleware,
+    SecurityHeadersMiddleware,
+    TrustedProxyMiddleware,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +64,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # unconditional whenever a migration is actually about to run, not just when Settings →
     # Backup's own schedule happens to be enabled.
     await migrate(app.state.db, settings.config_dir)
+
+    # Audit batch C3: say once, at startup, whether DNS-rebinding protection is on -- a
+    # WARNING in `none`/`proxy` mode while `LFTPWEB_ALLOWED_HOSTS` is unset (core/netguard.py).
+    stored_auth = await auth.load_auth_settings(app.state.db)
+    netguard.log_startup_posture(
+        settings.allowed_hosts, auth.effective_mode(stored_auth, settings.auth_mode)
+    )
+
+    netguard.log_trusted_proxies_posture(settings.trusted_proxies)
 
     app.state.events = EventBus()
     # Phase 8 (DESIGN.md §8): in-memory only, per docs/decisions.md -- single-process (§2),
@@ -153,6 +175,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         remote_pool=app.state.engine.pool,
         host_provider=_host_provider,
     )
+    # Download-client poller, stage 2a of #18 (docs/download-client-framework-spec.md §9,
+    # `core/clientsync.py`, this task): its own clock, independent of both the scan pass and
+    # the *arr poller above -- same background-loop shape, default off (every `download_client`
+    # row starts `enabled = 0`, migration 027 inserts none). No `events`/`in_flight_provider`/
+    # `delete_in_flight` seam, unlike `arr_sync` -- this scheduler never writes `item.state` or
+    # touches the filesystem (this module's own docstring), so it has nothing those seams exist
+    # to protect.
+    app.state.client_sync = ClientSyncScheduler(db=app.state.db, config_dir=settings.config_dir)
+    # Stage 2b of #18 (docs/download-client-framework-spec.md §14, prompts/2026-08-23-settle-
+    # gate-skip.md): AutoQueue needs the poller's finished-transfer cache for the client-shortened
+    # settle (below), but it's constructed above, before `ClientSyncScheduler` exists -- same
+    # plain-attribute wiring `app.state.engine.postprocess`/`delete_in_flight` use for the
+    # identical "can't hand over an instance that doesn't exist yet at construction time" reason.
+    app.state.engine.autoqueue.client_sync = app.state.client_sync
+    # The client-shortened settle (2026-08-24, prompts/2026-08-24-client-shortened-settle.md,
+    # reworked 2026-08-29, prompts/done/2026-08-29-settle-verify-under-existing-toggle.md;
+    # `core/autoqueue.py` item 8 -- gated on `settle.SettleSettings.client_skip_enabled`, on by
+    # default): its own background ticker needs to re-fingerprint an item's remote subtree
+    # independently of both the scan pass and the client poller, so it gets the identical
+    # `remote_pool`/`host_provider` seam `app.state.postprocess`/`app.state.arr_sync` already use
+    # above, for the identical "can't hand over an instance that doesn't exist yet at
+    # construction time" reason.
+    app.state.engine.autoqueue.remote_pool = app.state.engine.pool
+    app.state.engine.autoqueue.host_provider = _host_provider
 
     await app.state.engine.start()
     await app.state.queue.start()
@@ -160,11 +206,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await app.state.metrics_retention.start()
     await app.state.retention_scheduler.start()
     await app.state.arr_sync.start()
+    await app.state.client_sync.start()
+    await app.state.engine.autoqueue.start()
 
     logger.info("lftpweb %s started", __version__)
     try:
         yield
     finally:
+        await app.state.engine.autoqueue.stop()
+        await app.state.client_sync.stop()
         await app.state.arr_sync.stop()
         await app.state.retention_scheduler.stop()
         await app.state.metrics_retention.stop()
@@ -185,11 +235,26 @@ def create_app() -> FastAPI:
     # why a single ASGI middleware was chosen over a per-router Depends(). Added before any
     # router so a newly mounted router is covered without a second decision at the call site.
     app.add_middleware(AuthMiddleware)
+    # Audit batch C3: Host allow-list, WebSocket Origin, and the custom header on mutating API
+    # requests -- every auth mode. Added after AuthMiddleware so it runs *before* it (outermost-
+    # last), i.e. before any credential is looked at. See middleware.py.RequestGuardMiddleware.
+    app.add_middleware(RequestGuardMiddleware)
     # Added after AuthMiddleware so it wraps it (Starlette applies middleware outermost-last):
     # every response, including a 401/403 the auth gate itself produces and every static/SPA
     # response, carries the headers. See middleware.py for why this is the safe header subset
     # and why no CSP/HSTS is set here (audit S4).
     app.add_middleware(SecurityHeadersMiddleware)
+    # Audit batch C5: outermost, so every layer above sees the forwarded client IP / scheme when
+    # `LFTPWEB_TRUSTED_PROXIES` is set, and the untouched scope when it is not. See middleware.py.
+    app.add_middleware(TrustedProxyMiddleware)
+    # Response compression (2026-11-27): added last, so it is the very outermost layer and only
+    # ever sees the finished response on its way out -- the proxy, guard, security-header and
+    # auth layers above all still see the request, and answer it, exactly as before. Starlette's
+    # own rules keep it safe: gzip only for clients that send `Accept-Encoding: gzip` (so the
+    # image's plain `curl` healthcheck gets identity), WebSockets and non-HTTP scopes pass
+    # straight through, and anything with its own `Content-Encoding`, a 206, or an
+    # already-compressed / `text/event-stream` content type (the support-bundle zip) is left alone.
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
 
     app.include_router(health.router)
     app.include_router(stats.router)
@@ -199,8 +264,10 @@ def create_app() -> FastAPI:
     app.include_router(settings_queues.router)
     app.include_router(settings_postprocess.router)
     app.include_router(settings_arr.router)
+    app.include_router(settings_clients.router)
     app.include_router(browse.router)
     app.include_router(files.router)
+    app.include_router(disk_review.router)
     app.include_router(jobs.router)
     app.include_router(history.router)
     app.include_router(logs.router)

@@ -24,11 +24,174 @@ Skeleton for the next roll:
 ## [Unreleased]
 
 ### Added
+
 ### Changed
+
 ### Fixed
+
 ### Security
+
+## [0.4.0] — 2026-11-28
+
+### Added
+
+- **The settle-gate skip (Settings → Transfer) now verifies a client-reported "finished" release
+  on the filesystem in roughly five seconds, instead of trusting the client's status string.**
+  Once a configured download client (SABnzbd or rTorrent) reports a release finished, lftpweb
+  fingerprints its remote subtree, waits five seconds, fingerprints it again, and queues the item
+  only if nothing moved — falling straight back to the ordinary ≥60s settle gate on any mismatch
+  or missing information. This is the same existing toggle, now with a stronger meaning: turning
+  it on means "verify," never "trust outright." Also fixes a real gap this surfaced: a finished,
+  actively-seeding rTorrent torrent reports `SEEDING`, not `COMPLETED`, so this check could never
+  fire for an ordinary seeding torrent before this release — it now recognizes `SEEDING` too.
+
+### Changed
+
+- **Pages load faster: responses are compressed.** The server now gzips API and page responses
+  for browsers that ask for it (every browser does), so the Files page's large file list and the
+  JavaScript bundle download several times smaller. Nothing changes for clients that do not ask
+  for compression, and downloads of already-compressed files (support bundles) are untouched.
+- **The shipped `docker-compose.yml` now publishes the UI on `127.0.0.1:8087` instead of all
+  interfaces.** A fresh install defaults to `none` auth, which is full control for anyone who can
+  reach the port, so it should not be network-reachable until the operator chooses that.
+  Deployments that use their own compose file are unaffected. **Anyone using the shipped file and
+  browsing from another machine must put a reverse proxy in front or edit the `ports:` line** (a
+  specific LAN address is preferred over `"8087:8087"`); see README's "Network exposure."
+- **The settle-gate skip now defaults ON** — the fifth deliberate exception to this project's
+  "every new capability ships off" rule, after `move`-mode forced verification, the phase 7
+  scheduled backup, the settle gate itself, and "folder prefix during transfer." It earns the
+  exception because it now verifies on the filesystem rather than trusting a client's own
+  vocabulary outright, so a wrong or missing verdict costs nothing — the withhold gate, which has
+  no equivalent verification step, stays off by default, unchanged. **This is a default-on
+  behavior change for existing installs, and for anyone who had already switched this setting on
+  under its old meaning: a configured download client's finished releases will typically start
+  transferring sooner than before** — around five seconds after the client reports done and the
+  filesystem confirms it, instead of the full ~60s+ wait every release used to sit through. Turn
+  the toggle off to keep every release waiting out the full gate regardless of what a client
+  reports. A release with no download-client involvement, or one the client hasn't yet reported,
+  is completely unaffected either way.
+- **Changes made through the API now refuse a request a browser identifies as cross-site, in
+  every auth mode.** A POST/PUT/PATCH/DELETE is refused (403) only if the browser marks it
+  `Sec-Fetch-Site: cross-site`/`same-site`, or (old browsers) sends an `Origin` that matches
+  neither `Host`, `X-Forwarded-Host` nor `LFTPWEB_ALLOWED_HOSTS`; the UI's `X-Requested-With`
+  header always passes. **Scripts, API-key callers and tabs left open across the upgrade are
+  unaffected** — nothing new is required of them. `password` mode's CSRF token works as before.
+- **New `LFTPWEB_ALLOWED_HOSTS` setting (environment variable) for DNS-rebinding protection.**
+  Unset, nothing changes, but in `none` and `proxy` mode lftpweb logs a warning at startup and
+  shows a one-line banner until you set it — **recommended, not required**. **Once set, any
+  request whose `Host` isn't listed — page, API or WebSocket — gets a 403, and the WebSocket's
+  `Origin` must match**, so list every name and address you open lftpweb by
+  (`localhost`/`127.0.0.1` always work). Unset, the WebSocket is refused only when the browser
+  says it is cross-site. See README's "Network exposure."
+- **Settings → Transfer → "Extra lftp settings" now accepts only `set <key> <value>` lines**
+  (plus blank and `#` lines), using full setting names. **Saving refuses any other command, an
+  unknown or abbreviated setting name, a `;`, `&`, `|` or `!` in a value, and settings that could
+  run programs or write files, naming the line.** If a value saved before this release breaks
+  these rules, **transfers carry on**: the offending lines are skipped (the valid ones still
+  apply), and a banner and a log line say how many and which — fix them in Settings → Transfer.
+- **Settings → Connection refuses a host address that isn't a plain hostname or IP address**
+  (for example one starting with `-` or containing a space), instead of failing at transfer time.
+
+### Fixed
+
+- **A finished download no longer lingers on the Preflight box.** When SABnzbd moves a release to
+  history as completed or failed, or rTorrent reports a torrent as seeding, its Preflight row now
+  disappears on that poll instead of showing a stale "Extracting" or "downloading" status for up
+  to 2.5 minutes. A blank or failed response from the client still holds rows, as before, so the
+  list does not flicker.
+- **Files no longer lists things that disappeared from the seedbox before they were downloaded**,
+  such as SABnzbd's temporary `_UNPACK_` folders. Existing leftovers clear on the next full
+  scan; a failed, partial or between-scans pass never clears anything.
+- **Pages no longer pause for several seconds every few seconds on installs with many torrents.**
+  Matching download-client transfers to items is now indexed instead of compared pairwise.
+
+### Security
+
+- **Upgrade note: this release fixes security issues. Pull the new image** (deployments do not
+  auto-update). **No configuration change is required**: every hardening item below either
+  changes nothing until you opt in, or only applies when you take a new action (saving a
+  setting, changing an endpoint). Recommended after upgrading: set `LFTPWEB_ALLOWED_HOSTS` to the
+  names you open lftpweb by, and, behind a TLS-terminating reverse proxy, set
+  `LFTPWEB_TRUSTED_PROXIES` to the proxy's address. If you run auth mode `none`, read the
+  README's "Network exposure" section: that mode must only be used on a network where everything
+  that can reach the port is trusted. The limits that remain are listed under "Known gaps."
+
+- **Smaller auth and reverse-proxy hardening. No action needed on upgrade.** Nothing here changes
+  how an existing install behaves unless you opt in or take the specific action described.
+  `/docs`, `/redoc` and `/openapi.json` now sit behind the same login as the API (they were public
+  in every mode); in `none` mode they stay open, and anyone signed in keeps access. New opt-in
+  `LFTPWEB_TRUSTED_PROXIES` (comma-separated proxy IPs or CIDRs): when set, requests from those
+  peers have `X-Forwarded-For` and `X-Forwarded-Proto` honoured, so the session cookie gets
+  `Secure` behind a TLS proxy and the login rate limiter counts each real client separately
+  instead of every user sharing one bucket. **If you run behind a TLS-terminating reverse proxy,
+  set it to the proxy's address.** `*` trusts every peer and is unsafe. Unset, behaviour is
+  unchanged. Changing the password or turning `password` mode off through the settings API now
+  asks for the current password (the Settings page shows the field when needed), counted by the
+  login rate limiter; first-time setup and other edits ask for nothing.
+
+- **A seedbox file or folder name could run a command inside the container.** The quoting
+  lftpweb applied to names before handing them to lftp followed shell rules that lftp does not
+  share, so a specially crafted name (one containing backslashes and quotes, or a line break)
+  could end its quoting early. Auto-queue made this reachable without a click. Quoting now
+  follows lftp's real grammar and is tested against the real `lftp` binary; names containing a
+  line break, carriage return or NUL are refused with a clear `UNSAFE_PATH` failure instead of
+  being passed through (and are never retried). The same pass quotes the connection URL and
+  SSH key path, and rejects a host address that could be read as an `ssh` option.
+
+- **No cross-site protection in `none` or `proxy` mode, and settings write ran commands.** A
+  website a user on your network visited could change or delete things in lftpweb with a plain
+  cross-site request, or reach it as if it were the site itself by re-pointing its own hostname
+  at your instance (DNS rebinding), or read the live WebSocket stream. Separately, the free-text
+  extra lftp settings were placed into every transfer's script unchecked, so anyone able to save
+  settings could run commands inside the container. Mutating API requests a browser
+  marks as cross-site are now refused in every mode, WebSocket handshakes a browser marks as
+  cross-site are refused (and, with the host allow-list set, must match its origin), an optional
+  host allow-list closes DNS rebinding, extra lftp settings
+  are restricted to safe `set` lines and rewritten rather than passed through, and the host
+  address is validated when saved. No action is required on upgrade; setting `LFTPWEB_ALLOWED_HOSTS` is recommended.
+- **Container base refreshed and re-pinned**: `python:3.13-alpine` is now Alpine 3.24.4 / Python
+  3.13.18 (was 3.24.1 / 3.13.15), and the runtime stage runs `apk upgrade`. Published `0.3.1`
+  images carry OpenSSH client `10.3_p1-r0` (CVE-2026-60002, a client-side use-after-free
+  reachable from a hostile seedbox); the rebuilt image has `10.3_p1-r2`. Deployments do not
+  auto-update: pull the new image.
+- **certifi 2026.7.22 -> 2026.11.20** (GHSA-6q48-6c7w-9gw2: compromised emSign intermediates
+  were trusted).
+- **7-Zip built from upstream source (26.06)** instead of Alpine's 26.01 package, fixing
+  CVE-2026-14266 (XZ decoder heap overflow, reachable via `.xz`/`.tar.xz` downloads).
+- **unrar updated to 7.23 final** (was a 7.20 beta 3 build), fixing CVE-2026-14191 and the
+  cross-extraction symlink hardening.
+- **A hostile archive could write outside its own extraction directory.** Containment was only
+  checked after every archive in a release had been extracted into one shared directory, so a
+  symlink planted by one archive could be written *through* by the next, and hardlink members were
+  not considered at all. Every archive is now **listed before anything is extracted** and refused
+  outright — nothing written, the item ends `EXTRACT_FAILED` naming the reason and the member — if
+  any member is an absolute path, has a `..` component (backslashes included), is a symlink, or is
+  a hardlink; a listing that cannot be parsed is refused too. Each archive then extracts into its
+  own fresh directory and is merged into staging only after a post-check finds no symlink, no
+  hardlinked file and nothing escaping that directory; `unrar` also runs with `-ol-`. **A release
+  that carries a link now fails to extract instead of extracting** — legitimate releases
+  essentially never contain links; if one does, extract it by hand.
+
+- **A stored secret could be sent to a different server by editing the address.** Saved
+  passwords and API keys are write-only, so leaving the field blank means "keep the saved one"
+  — but changing the URL (download clients, Sonarr/Radarr) or the host address, port or username
+  (seedbox, password auth) with the field blank sent the *saved* secret to the *new* endpoint,
+  for someone who could only write settings. **Changing an endpoint now asks for the secret
+  again**: the request is refused (422) before anything is contacted, and the form marks the
+  field required with the reason. **No action is needed on upgrade**: saved configs keep
+  working, saves that don't change the endpoint still work with the secret blank, and trivial
+  edits (a trailing slash, hostname case, an explicit default port, stray whitespace) don't count
+  as a change. Key-based seedbox auth sends no secret and is unaffected.
+
 ### Deprecated
+
 ### Removed
+
+- **The settle-gate skip's old pure time-hold is gone.** A short-lived, never-recommended-default
+  variant of the skip above briefly trusted a client's terminal verdict once it was merely old
+  enough (no filesystem re-check at all) before this same release replaced it with the
+  verify-based mechanism described above. Anyone who had it switched on now gets the
+  filesystem-verified version under the identical setting, automatically.
 
 ## [0.3.1] — 2026-08-22
 

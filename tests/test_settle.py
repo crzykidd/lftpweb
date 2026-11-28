@@ -10,6 +10,7 @@ import aiosqlite
 import pytest
 
 from lftpweb.core import settle
+from lftpweb.core.clients.models import Transfer, TransferPhase
 from lftpweb.core.remote import RemoteEntry
 from lftpweb.db import migrate
 
@@ -414,3 +415,335 @@ async def test_settle_settings_default_on_and_round_trip(db):
     await settle.save_settle_settings(db, settle.SettleSettings(enabled=True))
     settings = await settle.load_settle_settings(db)
     assert settings.enabled is True
+
+
+async def test_client_skip_enabled_defaults_on_and_round_trips(db):
+    """Stage 2b of #18 (prompts/2026-08-23-settle-gate-skip.md), reworked 2026-08-29
+    (prompts/done/2026-08-29-settle-verify-under-existing-toggle.md): `client_skip_enabled` now
+    defaults `True` on a fresh install -- a same-day reversal of the `False` this same flag
+    shipped with, once it stopped meaning "trust the client's word" and started meaning "verify
+    it on the filesystem" (the user's own call: "yes, make it on by default since it verifies").
+    Also asserts the two fields are independently persisted -- a save that touches only one via
+    `SettleSettings(...)` (this module's own dataclass, not the API's merge logic) naturally
+    carries whatever the caller passed for the other, exercised here by round-tripping both
+    combinations.
+    """
+    settings = await settle.load_settle_settings(db)
+    assert settings.enabled is True
+    assert settings.client_skip_enabled is True
+
+    await settle.save_settle_settings(
+        db, settle.SettleSettings(enabled=True, client_skip_enabled=False)
+    )
+    settings = await settle.load_settle_settings(db)
+    assert settings.enabled is True
+    assert settings.client_skip_enabled is False
+
+    await settle.save_settle_settings(
+        db, settle.SettleSettings(enabled=False, client_skip_enabled=False)
+    )
+    settings = await settle.load_settle_settings(db)
+    assert settings.enabled is False
+    assert settings.client_skip_enabled is False
+
+
+async def test_client_skip_enabled_fallback_reads_true_for_a_blob_predating_the_field(db):
+    """`load_settle_settings`'s own `data.get("client_skip_enabled", True)` fallback -- fires
+    only when a stored blob predates this field entirely (saved before 2026-08-23's stage 2b
+    ever existed), so an install that has never touched this setting reads the *current* default
+    rather than a value frozen from before the field was introduced. Modelled here by writing a
+    blob with only `enabled` set, the exact shape a pre-stage-2b install's stored settings would
+    have.
+    """
+    await settle.save_settle_settings(db, settle.SettleSettings(enabled=True))
+    # Overwrite with the pre-stage-2b shape directly -- `SettleSettings` itself can't produce a
+    # blob missing the key, since `save_settle_settings` always writes both fields.
+    await db.execute(
+        "UPDATE setting SET value = '{\"enabled\": true}' WHERE key = ?", (settle.SETTING_KEY,)
+    )
+    await db.commit()
+
+    settings = await settle.load_settle_settings(db)
+    assert settings.enabled is True
+    assert settings.client_skip_enabled is True
+
+
+# --- The client-verdict skip's own matching (stage 2b of #18) -----------------------------
+#
+# Pure functions, no database, no scheduler -- `core/clientsync.py.ClientSyncScheduler.
+# finished_transfers`'s own candidate shape (`(instance_id, instance_name, Transfer)`)
+# constructed directly here rather than through the real poller/fake SABnzbd, the same "unit
+# test the pure half separately from the wired-up half" split this module's own docstring
+# describes for `compute_fingerprints`/`advance_settle`/`is_settled` above.
+# `tests/test_autoqueue.py` and `tests/test_clientsync.py` cover the wired-up half.
+
+
+def _transfer(
+    *, phase: TransferPhase, content_path: str | None, completed_at: str | None = None
+) -> Transfer:
+    return Transfer(
+        client_id="nzo-1",
+        name="Show.S01.1080p-GRP",
+        phase=phase,
+        raw_status=phase.value,
+        raw={},
+        content_path=content_path,
+        completed_at=completed_at,
+    )
+
+
+def test_find_client_completion_matches_on_exact_path_equality():
+    candidates = [
+        (
+            1,
+            "SABnzbd",
+            _transfer(phase=TransferPhase.COMPLETED, content_path="/complete/ar-tv/Show.S01"),
+        )
+    ]
+    result = settle.find_client_completion("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+    instance_id, instance_name, transfer = result
+    assert instance_id == 1
+    assert instance_name == "SABnzbd"
+    assert transfer.content_path == "/complete/ar-tv/Show.S01"
+
+
+def test_find_client_completion_matches_a_component_boundary_child():
+    # A client reporting a specific file inside a multi-file release directory.
+    candidates = [
+        (
+            1,
+            "SABnzbd",
+            _transfer(
+                phase=TransferPhase.COMPLETED,
+                content_path="/complete/ar-tv/Show.S01/Show.S01E01.mkv",
+            ),
+        )
+    ]
+    result = settle.find_client_completion("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+
+
+def test_find_client_completion_rejects_a_bare_prefix_that_straddles_a_name_boundary():
+    """The exact anti-example this task's own handoff prompt names: a sibling directory that
+    merely shares a name prefix must never read as a match -- the bug a bare `str.startswith`
+    would produce.
+    """
+    candidates = [
+        (
+            1,
+            "SABnzbd",
+            _transfer(
+                phase=TransferPhase.COMPLETED,
+                content_path="/complete/ar-tv/Show.S01.EXTRA",
+            ),
+        )
+    ]
+    result = settle.find_client_completion("/complete/ar-tv/Show.S01", candidates)
+    assert result is None
+
+
+def test_find_client_completion_ignores_a_queue_side_non_terminal_status():
+    """A queue-side status (still downloading/verifying/etc) must never satisfy the gate, even
+    with an exact path match -- only a terminal, history-derived, *finished* verdict counts
+    (`settle.FINISHED_TRANSFER_PHASES` -- `COMPLETED` or `SEEDING`; see the test below for
+    `SEEDING` now matching, and `test_find_client_completion_still_rejects_verifying` for why
+    `VERIFYING` stays excluded even though it can coexist with a `complete` torrent flag).
+    """
+    for phase in (
+        TransferPhase.QUEUED,
+        TransferPhase.DOWNLOADING,
+        TransferPhase.PAUSED,
+        TransferPhase.VERIFYING,
+        TransferPhase.EXTRACTING,
+        TransferPhase.FAILED,
+        TransferPhase.UNKNOWN,
+    ):
+        candidates = [
+            (1, "SABnzbd", _transfer(phase=phase, content_path="/complete/ar-tv/Show.S01"))
+        ]
+        assert settle.find_client_completion("/complete/ar-tv/Show.S01", candidates) is None
+
+
+def test_find_client_completion_matches_a_seeding_verdict():
+    """2026-08-24, prompts/2026-08-24-client-shortened-settle.md: the defect this task fixes --
+    `core/clients/rtorrent.py._classify_token` maps a finished, actively-seeding torrent to
+    `SEEDING`, never `COMPLETED`, so the gate must accept `SEEDING` too or it can never fire for
+    an ordinary seeding torrent at all. Watched this assertion fail (`assert result is not None`
+    against `None`) before widening `find_client_completion`'s phase check -- see this task's own
+    final report for the exact failure.
+    """
+    candidates = [
+        (
+            2,
+            "rTorrent",
+            _transfer(phase=TransferPhase.SEEDING, content_path="/complete/ar-tv/Show.S01"),
+        )
+    ]
+    result = settle.find_client_completion("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+    instance_id, instance_name, transfer = result
+    assert instance_id == 2
+    assert instance_name == "rTorrent"
+    assert transfer.phase is TransferPhase.SEEDING
+
+
+def test_find_client_completion_still_rejects_verifying():
+    """`VERIFYING` (rTorrent's `hashing`, which overrides every other flag per `_classify_token`'s
+    own total ordering) must never satisfy the gate even with an exact path match -- a torrent
+    re-checking its own data is not known-good regardless of what `complete`/`is_active` said a
+    moment before the recheck began. The one phase this task's widening deliberately does NOT
+    also accept.
+    """
+    candidates = [
+        (
+            2,
+            "rTorrent",
+            _transfer(phase=TransferPhase.VERIFYING, content_path="/complete/ar-tv/Show.S01"),
+        )
+    ]
+    assert settle.find_client_completion("/complete/ar-tv/Show.S01", candidates) is None
+
+
+def test_find_client_completion_ignores_a_completed_transfer_with_no_content_path():
+    """Absent is not a verdict (spec §4.2): a `COMPLETED` transfer that never reports
+    `content_path` at all (declared-unsupported, or the connector simply didn't populate it)
+    must never match -- there is nothing to compare against, so this must not fall back to
+    matching on name.
+    """
+    candidates = [(1, "SABnzbd", _transfer(phase=TransferPhase.COMPLETED, content_path=None))]
+    assert settle.find_client_completion("/complete/ar-tv/Show.S01", candidates) is None
+
+
+def test_find_client_completion_empty_candidates_is_not_a_match():
+    """An unreachable client / blank queue-and-history response / `client_skip_enabled` off
+    upstream all converge on an empty candidate list -- must read as "no information," never as
+    an error.
+    """
+    assert settle.find_client_completion("/complete/ar-tv/Show.S01", []) is None
+
+
+def test_find_client_completion_empty_item_path_never_matches():
+    candidates = [(1, "SABnzbd", _transfer(phase=TransferPhase.COMPLETED, content_path="/x"))]
+    assert settle.find_client_completion("", candidates) is None
+
+
+def test_find_client_completion_returns_the_first_match_among_several_candidates():
+    unrelated = _transfer(phase=TransferPhase.COMPLETED, content_path="/complete/ar-tv/Other")
+    matching = _transfer(phase=TransferPhase.COMPLETED, content_path="/complete/ar-tv/Show.S01")
+    candidates = [(1, "SABnzbd", unrelated), (2, "rTorrent", matching)]
+    result = settle.find_client_completion("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+    assert result[0] == 2
+    assert result[1] == "rTorrent"
+
+
+# --- The withhold gate's own matching (stage 3 of #18) -- `find_client_failure`'s mirror-image
+# coverage of `find_client_completion` above, over the identical pure `_transfer` helper.
+#
+# `client_completion_ready` and its own coverage (the settle-gate skip's pure time-hold, "wait
+# CLIENT_COMPLETION_HOLD_S before trusting a terminal verdict") lived here until 2026-08-29
+# (prompts/done/2026-08-29-settle-verify-under-existing-toggle.md) -- deleted outright alongside
+# the function itself, not weakened into asserting nothing. See `docs/decisions.md` and
+# `tests/test_client_shortened_settle.py` for what replaced it: a re-fingerprint verify under the
+# same `client_skip_enabled` toggle, covered end to end in that file rather than as a pure-timing
+# unit test here, since there is no longer a pure clock comparison to unit-test in isolation.
+
+
+def test_find_client_failure_matches_on_exact_path_equality():
+    candidates = [
+        (
+            1,
+            "SABnzbd",
+            _transfer(phase=TransferPhase.FAILED, content_path="/complete/ar-tv/Show.S01"),
+        )
+    ]
+    result = settle.find_client_failure("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+    instance_id, instance_name, transfer = result
+    assert instance_id == 1
+    assert instance_name == "SABnzbd"
+    assert transfer.content_path == "/complete/ar-tv/Show.S01"
+
+
+def test_find_client_failure_matches_a_component_boundary_child():
+    candidates = [
+        (
+            1,
+            "SABnzbd",
+            _transfer(
+                phase=TransferPhase.FAILED,
+                content_path="/complete/ar-tv/Show.S01/Show.S01E01.mkv",
+            ),
+        )
+    ]
+    result = settle.find_client_failure("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+
+
+def test_find_client_failure_rejects_a_bare_prefix_that_straddles_a_name_boundary():
+    """The identical anti-example `find_client_completion`'s own test names: a sibling directory
+    that merely shares a name prefix must never read as a match.
+    """
+    candidates = [
+        (
+            1,
+            "SABnzbd",
+            _transfer(phase=TransferPhase.FAILED, content_path="/complete/ar-tv/Show.S01.EXTRA"),
+        )
+    ]
+    result = settle.find_client_failure("/complete/ar-tv/Show.S01", candidates)
+    assert result is None
+
+
+def test_find_client_failure_ignores_a_non_terminal_status():
+    """Only an explicit, terminal `FAILED` verdict may ever withhold anything (spec §4.2) -- a
+    queue-side status, `UNKNOWN`, and even `COMPLETED` (a different question entirely, answered
+    by `find_client_completion`) must never satisfy this gate.
+    """
+    for phase in (
+        TransferPhase.QUEUED,
+        TransferPhase.DOWNLOADING,
+        TransferPhase.PAUSED,
+        TransferPhase.VERIFYING,
+        TransferPhase.EXTRACTING,
+        TransferPhase.SEEDING,
+        TransferPhase.COMPLETED,
+        TransferPhase.UNKNOWN,
+    ):
+        candidates = [
+            (1, "SABnzbd", _transfer(phase=phase, content_path="/complete/ar-tv/Show.S01"))
+        ]
+        assert settle.find_client_failure("/complete/ar-tv/Show.S01", candidates) is None
+
+
+def test_find_client_failure_ignores_an_outright_failure_with_no_content_path():
+    """`docs/transfers-redesign-spec.md` §4.3: "a client failing outright needs no code" -- an
+    outright failure never lands any bytes, so it has no on-disk path to report at all. Absent is
+    not a verdict (spec §4.2): no `content_path`, no match, ever, never a name-based fallback.
+    """
+    candidates = [(1, "SABnzbd", _transfer(phase=TransferPhase.FAILED, content_path=None))]
+    assert settle.find_client_failure("/complete/ar-tv/Show.S01", candidates) is None
+
+
+def test_find_client_failure_empty_candidates_is_not_a_match():
+    """An unreachable client / blank queue-and-history response / `WithholdSettings.enabled` off
+    upstream all converge on an empty candidate list -- must read as "no information," never as a
+    withhold.
+    """
+    assert settle.find_client_failure("/complete/ar-tv/Show.S01", []) is None
+
+
+def test_find_client_failure_empty_item_path_never_matches():
+    candidates = [(1, "SABnzbd", _transfer(phase=TransferPhase.FAILED, content_path="/x"))]
+    assert settle.find_client_failure("", candidates) is None
+
+
+def test_find_client_failure_returns_the_first_match_among_several_candidates():
+    unrelated = _transfer(phase=TransferPhase.FAILED, content_path="/complete/ar-tv/Other")
+    matching = _transfer(phase=TransferPhase.FAILED, content_path="/complete/ar-tv/Show.S01")
+    candidates = [(1, "SABnzbd", unrelated), (2, "rTorrent", matching)]
+    result = settle.find_client_failure("/complete/ar-tv/Show.S01", candidates)
+    assert result is not None
+    assert result[0] == 2
+    assert result[1] == "rTorrent"

@@ -55,6 +55,26 @@ class Settings(BaseSettings):
     # stored," which itself defaults to `none` for a fresh install.
     auth_mode: str | None = None
 
+    # Audit batch C3 (DESIGN.md §8, `core/netguard.py`): DNS-rebinding protection. A
+    # comma-separated list of the Host names lftpweb may be reached by (`name`, `name:port`,
+    # `1.2.3.4`, `[::1]:8087`, or `*.example.com` for any subdomain). Unset (the default) accepts
+    # any Host, as before -- with a startup WARNING and a UI banner in `none`/`proxy` mode. Set,
+    # every request (UI, API and WebSocket, every auth mode) whose Host is not listed gets a
+    # 403. `localhost`, `127.0.0.1` and `::1` are always allowed, so the container healthcheck
+    # and a local recovery path keep working. Like `LFTPWEB_AUTH_MODE`, deliberately an env var
+    # and not a setting: a wrong value is fixed by restarting, never by reaching the UI.
+    allowed_hosts: str | None = None
+
+    # Audit batch C5 (DESIGN.md §8, `core/netguard.py.parse_trusted_proxies`): a comma-separated
+    # list of IPs / CIDRs of the reverse proxies whose `X-Forwarded-For` / `X-Forwarded-Proto`
+    # lftpweb should believe (`*` trusts every peer -- unsafe, documented as such). Unset (the
+    # default) changes nothing: the headers are not read by lftpweb, so the login rate limiter
+    # keys on the socket peer and the session cookie is `Secure` only if the request itself
+    # arrived over https. Set, a request whose peer is listed has its client IP and scheme taken
+    # from those headers (`middleware.TrustedProxyMiddleware`). Like `LFTPWEB_ALLOWED_HOSTS`,
+    # an env var and not a setting: a wrong value is fixed by restarting, never from the UI.
+    trusted_proxies: str | None = None
+
     # 2026-08-16 (docs/decisions.md): baked at image *build* time, not runtime -- unlike
     # every other setting here, these come from `docker build --build-arg` in
     # .github/workflows/publish.yml, landed as `ENV` in docker/Dockerfile's `runtime` stage,

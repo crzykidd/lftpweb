@@ -4,9 +4,13 @@ is not modeled speculatively ahead of the phases that need it.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from lftpweb.config import settings as _app_settings
+from lftpweb.core import lftp as _lftp
+from lftpweb.core import netguard as _netguard
 
 # Input length caps (audit S3, docs/audit-v0.1.0.md). Chosen deliberately *generous* -- large
 # enough that no legitimate value is ever rejected, small enough that an attacker can't hand the
@@ -50,6 +54,10 @@ class HealthResponse(BaseModel):
     # UI reads this to show "resumes at HH:MM" rather than a bare "paused" that would otherwise
     # look identical to an indefinite one.
     queue_paused_until: str | None = None
+    # Audit batch C3: set while stored "Extra lftp settings" lines fail validation and are being
+    # ignored (`core/queue.py.TransferQueue.lftp_settings_ignored`) -- a count and the first
+    # offending line. Transfers are not held. `None` normally.
+    lftp_settings_ignored: str | None = None
     # 2026-08-16 (docs/decisions.md): also not in §12's literal shape, same reasoning as
     # `repo_url` above -- `config.Settings.build_sha`/`.build_channel` are baked at image
     # *build* time (docker/Dockerfile's `runtime` stage, .github/workflows/publish.yml), and
@@ -59,6 +67,15 @@ class HealthResponse(BaseModel):
     # plain `v<version>` rendering in that case, never a lie about the channel.
     build_sha: str | None = None
     build_channel: str | None = None
+    # 2026-08-23 (`core/clientsync.py`, this task) -- whether the download-client poller's own
+    # background loop is alive, the identical "is the scheduler task still running" signal
+    # `scheduler_alive` already surfaces for `core/queue.py.TransferQueue`. **Not** the *arr
+    # poller's own equivalent, generalized: `core/arrsync.py.ArrSyncScheduler.is_alive` has no
+    # entry in this response at all today, so there was no existing "the way the *arr poller
+    # does" pattern in this endpoint to actually mirror for a client-instance poller either --
+    # this field follows the one loop-aliveness precedent this endpoint does already have
+    # (`scheduler_alive`), not a nonexistent one; see this task's own report for the detail.
+    client_sync_alive: bool = True
 
 
 class StatsResponse(BaseModel):
@@ -101,6 +118,21 @@ class HostIn(BaseModel):
     password: str | None = Field(default=None, max_length=MAX_SECRET_LEN)
     ssh_key: str | None = Field(default=None, max_length=MAX_KEY_LEN)
     known_hosts_policy: KnownHostsPolicy = "accept-and-pin"
+
+    @field_validator("address")
+    @classmethod
+    def _address_is_safe_for_lftp(cls, value: str) -> str:
+        """Audit batch C3: the same rule `core/lftp.py.build_rc_text` enforces at spawn (one
+        definition, `lftp.ADDRESS_RE`), checked at save so a bad address is a 422 here rather
+        than a failed job later. A leading `-` would reach `ssh` as an option. Stored values
+        from before this check are not migrated; they already fail clearly at spawn.
+        """
+        if not _lftp.is_valid_address(value):
+            raise ValueError(
+                "address must be a hostname or IP address: letters, digits, '.', '-', ':', "
+                "'%', '[' and ']' only, starting with a letter or digit"
+            )
+        return value
 
 
 class HostOut(BaseModel):
@@ -305,10 +337,21 @@ class SettleSettingsOut(BaseModel):
     # from a stored value -- the defaults here are only for the OpenAPI schema.
     required_scans: int = 2
     min_age_s: float = 60.0
+    # Stage 2b of #18 (prompts/2026-08-23-settle-gate-skip.md), reworked 2026-08-29
+    # (prompts/done/2026-08-29-settle-verify-under-existing-toggle.md) -- see
+    # `core/settle.py.SettleSettings.client_skip_enabled`'s own docstring for the full "why
+    # `True`" reasoning (a same-day reversal of the `False` default this same flag shipped with,
+    # once it stopped meaning "trust the client's word" and started meaning "verify it"). Nested
+    # under `enabled` behaviorally, not structurally: this field can be `True` while `enabled` is
+    # `False` (nothing enforces the pairing at this layer), but `core/autoqueue.py.on_scan` only
+    # ever reads it once `enabled`'s own check has already decided an item isn't settled, so an
+    # inconsistent combination is simply inert rather than a state the API needs to reject.
+    client_skip_enabled: bool = True
 
 
 class SettleSettingsIn(BaseModel):
     enabled: bool = True
+    client_skip_enabled: bool = True
 
 
 # --- Settings -> the removal grace period (`core/mount_sentinel.py`, DESIGN.md §7.3) -----
@@ -756,6 +799,16 @@ class FileNode(BaseModel):
     # comment in migration 018 ("not published in the item projection").
     arr_status: str | None = None
     arr_status_at: str | None = None
+    # Which download client fetched this item (2026-08-30, prompts/2026-08-30-client-chip-on-
+    # files-tree.md, migration 033): `download_client.name`/`client_type`, joined via `item.
+    # download_client_id` the same way `arr_status` above joins `arr_instance` -- the identical
+    # `client_instance_name`/`client_instance_kind` field names `JobOut`/`HistoryJobOut` already
+    # carry (`core/queue.py.list_jobs`'s own docstring), read here straight off the item rather
+    # than resolved from a queue binding. `None` for both whenever this item has no recorded
+    # client: every item downloaded before migration 033 shipped, or one the poller hasn't
+    # matched a transfer's own path to yet.
+    client_instance_name: str | None = None
+    client_instance_kind: str | None = None
     facets: LifecycleFacets
 
 
@@ -959,6 +1012,19 @@ class JobOut(BaseModel):
     # the one field that reliably says "this is a Sonarr instance" vs. "this is a Radarr
     # instance". `null` under the same condition `arr_instance_name` is null.
     arr_instance_kind: str | None = None
+    # 2026-08-30 (prompts/2026-08-30-downloader-icon-on-rows.md, migration 033): the download-
+    # client instance that fetched this item, resolved via `item.download_client_id ->
+    # download_client.name`/`client_type` -- the same shape `arr_instance_name`/`arr_instance_kind`
+    # just above already have, one column pair per external system this item is linked to. `null`
+    # whenever this item has no recorded client: every item downloaded before migration 033 shipped
+    # (forward-only, no backfill -- docs/decisions.md), or one the poller has never matched a
+    # transfer's own reported path to (`core/clientsync.py._write_client_attribution`'s own
+    # docstring). `client_instance_kind` is the connector registry key (e.g. `'sabnzbd'`,
+    # `'rtorrent'`) -- a display switch only (`components/LifecycleIcons.tsx.ClientBrandMark`'s own
+    # comment on why that's allowed, not a capability lookup), never `download_client_id` itself,
+    # which stays server-side only -- the identical convention `arr_download_id` already sets.
+    client_instance_name: str | None = None
+    client_instance_kind: str | None = None
     # **Which box this row belongs in** (2026-08-20, docs/transfers-redesign-spec.md §3.2's
     # pipeline-completion rule) -- `true` = Active/pending, `false` = Complete. Computed
     # server-side by `core/pipeline_flight.py`, the *same* expression `GET /api/jobs/complete`
@@ -1006,16 +1072,36 @@ class JobsResponse(BaseModel):
 # response rather than as rows, per the user's own decision (`docs/decisions.md`). --------------
 
 
+class PreflightContributorOut(BaseModel):
+    """One upstream's own pre-merge view of a row (2026-08-23, finding #3) -- mirrors
+    `core/preflight.py.PreflightContributor` field for field. `[]` on `PreflightRowOut.
+    contributors` below for a standalone row; exactly two entries, *arr then client, for a row
+    `api/jobs.py._merge_client_field_into_arr` folded together. Read-only history, same as its
+    backend counterpart -- an expand renders this, never acts on it.
+    """
+
+    source: str
+    source_label: str
+    source_kind: str | None
+    status_label: str | None
+    size_bytes: int | None
+    size_remaining_bytes: int | None
+
+
 class PreflightRowOut(BaseModel):
     """One Preflight box row. Deliberately thin -- no `id`, no `queue_position`, no
     `bytes_done`: there is no `item` and no `job` behind this row yet, and the handoff prompt's
     own "the rows are inert, and the box is what makes that structural" is exactly why nothing
     here invites a per-row control (chevrons, Dismiss, Start now, Stop) that would need one.
+    **An expand is not such a control** -- it adds no `onClick` that reaches the backend, only
+    unfolds `contributors` (below) into a client-side detail panel already fully present on this
+    same response.
     """
 
-    # `'arr'` or `'settle'` today (`core/preflight.py.PreflightSource`); widened, not replaced,
-    # if a further source ever lands. The frontend's own *arr-specific rendering (the brand-logo
-    # chip) is gated on this, never inferred from `source_kind` alone.
+    # `'arr'`, `'settle'`, or `'client'` today (`core/preflight.py.PreflightSource`, `'client'`
+    # added 2026-08-23 alongside `core/clientsync.py`); widened, not replaced, if a further
+    # source ever lands. The frontend's own *arr-specific rendering (the brand-logo chip) is
+    # gated on this, never inferred from `source_kind` alone.
     source: str
     queue_id: int
     # The bound queue's own display identity (2026-08-21, "the columns moved around" fix) -- so
@@ -1064,6 +1150,13 @@ class PreflightRowOut(BaseModel):
     # `item_settle` history yet -- both fields together, never one alone.
     wait_scans: int | None
     wait_since: str | None
+    # Both contributors' own pre-merge view for a row deduped across the *arr and a download
+    # client (2026-08-23, finding #3: "we should show a sonarr AND a SAB icon and have the
+    # latest status from SAB") -- `[]` for a row from a single source, exactly two entries
+    # (*arr, then client) for a merged one. Every field above this line already reflects the
+    # §9.2-precedence *winner*; this is the losing side's own reading, kept for provenance
+    # display and the row's expand, never re-merged or re-interpreted client-side.
+    contributors: list[PreflightContributorOut] = Field(default_factory=list)
 
 
 class PreflightGatedQueueOut(BaseModel):
@@ -1081,6 +1174,75 @@ class PreflightGatedQueueOut(BaseModel):
     reason: str
 
 
+class PreflightUnattributedClientOut(BaseModel):
+    """One line of the Preflight box's "this client reports items, none attributable" banner
+    (finding #2, 2026-08-23, prompts/2026-08-23-tilde-and-visibility.md) -- the mount-gate
+    banner's own shape (`PreflightGatedQueueOut` above), applied to a different silent-drop: a
+    configured, authenticating, enabled download-client instance whose category -> queue mapping
+    doesn't cover what it's currently reporting, so `core.clientsync.ClientSyncScheduler`'s own
+    "silently omitted" attribution rule (spec §8.3, right for the *arr source) makes it
+    indistinguishable from broken. `count` is `core.clientsync.ClientSyncScheduler.
+    unattributed_clients`'s own count of unattributable, Preflight-eligible-phase transfers from
+    that instance's most recent pass -- never zero (a quiet, fully-attributed client has nothing
+    to say here at all, so it simply isn't in the list). `client_id` (finding #13, 2026-08-23,
+    prompts/2026-08-23-category-control-and-banner-link.md) lets the frontend banner deep-link
+    straight to this specific instance in Settings -> Clients, rather than naming a settings path
+    the user has to navigate by hand.
+    """
+
+    client_id: int
+    client_name: str
+    count: int
+    # Widened 2026-08-23 (round 4, live evidence) -- `count` alone told a user *that* a client
+    # had unattributable items, never *which* categories to go map: a client that already had
+    # `ar-tv` mapped left the user guessing what else needed one. `categories` is every distinct
+    # category name seen among this pass's unattributable items, sorted, **excluding** "no
+    # category at all" -- that is `no_category_count`'s own job, a different problem (a client
+    # simply not labelling its downloads) with a different fix than "map this category."
+    categories: list[str] = []
+    no_category_count: int = 0
+
+
+class PreflightUnboundClientOut(BaseModel):
+    """One line of the Preflight box's "connected, but contributing nothing" banner (this task,
+    prompts/done/2026-08-31-surface-inert-download-clients.md; the incident and the gap it closes
+    are `docs/decisions.md`'s 2026-08-31 entry and `docs/download-client-framework-spec.md` §8.3's
+    round 7 correction). Round 7 named a failure mode round 6's own "every observed category
+    defaults to excluded" rule (migration 032) produces but never announces: an enabled client can
+    poll perfectly (`last_poll_ok: true`, every field `native`) while every one of its categories
+    is `excluded=True, queue_id=None`, and **nothing said so** -- `unattributed_clients` above is
+    silent by design for exactly this state (round 6 point 5's own banner-quieting fix, correct
+    for a second lftpweb instance's own categories on a shared seedbox, indistinguishable from
+    this instance's own categories simply never having been bound).
+
+    **Reported for a client the exact same way `source_configured`'s client half decides whether
+    to count it** (`api/jobs.py.get_preflight`'s own docstring: "an enabled download-client
+    instance with at least one enabled category -> queue binding"): this is every **enabled**
+    download-client instance *absent* from that same predicate's result, computed as a set
+    difference over the identical query -- never a second hand-written "is this client usable"
+    rule. `tests/test_preflight_api.py`'s invariant test asserts the two agree on every request,
+    so a future drift between them fails a test instead of quietly starting a second incident
+    like the one this task exists to prevent a repeat of.
+
+    **Never reported for a client with *some* bindings.** A client with one enabled binding and
+    nine excluded categories is the §17.7 safety boundary working exactly as designed (findings
+    #10-16: two lftpweb instances can share one seedbox, each seeing the other's categories and
+    correctly ignoring them) -- warning there would nag forever about the other instance's own
+    categories, the identical failure `unattributed_clients` above was already corrected once to
+    avoid. This field is a strict subset of "enabled clients with zero enabled bindings," not "any
+    client with an excluded category anywhere."
+
+    `category_count`/`excluded_count` carry what the banner needs to be specific -- "N categories
+    observed, M excluded" -- without a second round trip to Settings; both are `0` for a client
+    that has never observed a category at all (never polled, or a fresh install).
+    """
+
+    client_id: int
+    client_name: str
+    category_count: int
+    excluded_count: int
+
+
 class PreflightResponse(BaseModel):
     """`GET /api/queue/preflight`. `source_configured=False` (with `rows` always empty in that
     case) means "no row source is configured at all" (no bound, enabled *arr instance anywhere,
@@ -1096,6 +1258,15 @@ class PreflightResponse(BaseModel):
     source_configured: bool
     rows: list[PreflightRowOut]
     gated_queues: list[PreflightGatedQueueOut] = []
+    # Finding #2's own banner (2026-08-23) -- independent of `source_configured`/`gated_queues`,
+    # same reasoning as the mount gate: a client can have items nothing can attribute whether or
+    # not any *arr/settle source is configured at all.
+    unattributed_clients: list[PreflightUnattributedClientOut] = []
+    # This task, closing spec §8.3 round 7's named gap -- also independent of the other three
+    # fields, and deliberately not folded into `unattributed_clients` (that field means "reached
+    # attribution and found no home"; this one means "never reached attribution at all, because
+    # nothing is bound"). See `PreflightUnboundClientOut`'s own docstring for the full incident.
+    unbound_clients: list[PreflightUnboundClientOut] = []
 
 
 class CompleteJobsResponse(BaseModel):
@@ -1280,6 +1451,21 @@ class TransferSettingsIn(BaseModel):
     retry_backoff_base_s: float
     extra_lftp_settings: str
 
+    @field_validator("extra_lftp_settings")
+    @classmethod
+    def _extra_lftp_settings_are_safe(cls, value: str) -> str:
+        """Audit batch C3: only `set <key> <value>` lines with an allowed key (see
+        `core/lftp.py.parse_extra_lftp_settings`). A 422 names the first offending line. The
+        user's text is stored as typed; what reaches lftp is always the re-emitted form.
+
+        Input only: `TransferSettingsOut` inherits this class, and a value stored before this
+        check existed must still be *readable* (Settings → Transfer is where it gets fixed;
+        bad lines are skipped at spawn and reported, `core/queue.py._admit`).
+        """
+        if cls is TransferSettingsIn:
+            _lftp.parse_extra_lftp_settings(value)
+        return value
+
 
 class TransferSettingsOut(TransferSettingsIn):
     """...plus the one read-only number the two-value bandwidth model adds: the limit actually
@@ -1382,6 +1568,13 @@ class HistoryJobOut(BaseModel):
     arr_status_at: str | None = None
     arr_instance_name: str | None = None
     arr_instance_kind: str | None = None
+    # 2026-08-30 (prompts/2026-08-30-downloader-icon-on-rows.md, migration 033) -- the same
+    # `item.download_client_id -> download_client.name`/`client_type` join `JobOut` above already
+    # carries, joined here via the identical `LEFT JOIN download_client` shape `arr_instance` uses.
+    # `null` whenever this item has no recorded client -- see `JobOut.client_instance_name`'s own
+    # comment for the fuller reasoning (forward-only migration, no backfill).
+    client_instance_name: str | None = None
+    client_instance_kind: str | None = None
 
 
 class HistoryQueueSummaryOut(BaseModel):
@@ -1560,6 +1753,10 @@ class AuthSettingsIn(BaseModel):
     # (see api/auth.py.put_auth_settings and core/auth.py's module docstring).
     username: str | None = Field(default=None, max_length=MAX_NAME_LEN)
     new_password: str | None = Field(default=None, max_length=MAX_SECRET_LEN)
+    # Audit batch C5 (F14): required only when a password is already protecting the instance and
+    # this request would replace it (`new_password`) or switch away from `password` mode.
+    # Verified like `POST /password`'s. Never stored or echoed.
+    current_password: str | None = Field(default=None, max_length=MAX_SECRET_LEN)
 
 
 class AuthSettingsOut(BaseModel):
@@ -1592,6 +1789,13 @@ class AuthSessionOut(BaseModel):
     # Present only when `authenticated` via a password-mode session -- what the frontend
     # attaches as `X-CSRF-Token` on every mutating request (DESIGN.md §8).
     csrf_token: str | None = None
+    # Audit batch C3: whether `LFTPWEB_ALLOWED_HOSTS` is set (DNS-rebinding protection on).
+    # The app shell shows a banner in `none`/`proxy` mode while it is not
+    # (`frontend/src/lib/securityBanners.ts`). Read from the environment on every response, so
+    # no route can forget to fill it in.
+    allowed_hosts_set: bool = Field(
+        default_factory=lambda: _netguard.parse_allowed_hosts(_app_settings.allowed_hosts).enforced
+    )
 
 
 class ApiKeyOut(BaseModel):
@@ -1701,6 +1905,487 @@ class ArrPollSettingsIn(ArrPollSettingsOut):
     explicitly, mirroring `api/backup.py.put_backup_settings`'s inline range check rather than a
     pydantic field constraint, so the error message can name the actual bound.
     """
+
+
+# --- Download clients (docs/download-client-framework-spec.md, stage 1b of #18) ----------------
+#
+# `api/settings_clients.py` -- instance CRUD, `client-types` (the registry's declared config
+# schemas), and test-connection. Mirrors `ArrInstanceIn`/`ArrInstanceOut`/`ArrTestResponse`
+# above closely (this task's own handoff prompt: "the shape to mirror"), widened for what the
+# framework spec adds that *arr integration never needed: a connector-declared config schema
+# (spec §8.1) instead of a fixed `base_url`/`api_key` pair, multiple base paths (spec §8.2), and
+# a category -> queue mapping (spec §8.3).
+
+
+class ClientConfigFieldOut(BaseModel):
+    """One entry in a connector's declared connection-config schema
+    (`core.clients.base.ConfigField`, spec §8.1) -- projected to the wire so stage 1b-ii's
+    Settings page can render one generic form for every registered connector without knowing
+    anything about the connector that declared it.
+    """
+
+    key: str
+    label: str
+    kind: Literal["str", "int", "bool", "secret"]
+    required: bool = True
+    default: Any = None
+    help_text: str | None = None
+
+
+class ClientTypeOut(BaseModel):
+    """One entry in `GET /api/settings/client-types` -- one registered connector
+    (`core.clients.registered_clients()`, spec §6). `family` is display grouping only, never a
+    behavioural branch (spec §5.1) -- it groups the settings picker, nothing more.
+    """
+
+    client_type: str
+    family: Literal["usenet", "torrent"]
+    config_schema: list[ClientConfigFieldOut]
+
+
+class DownloadClientBasePathIn(BaseModel):
+    """One base path to save (migration 028, spec §8.2 correction, 2026-08-22). `path` is the
+    SSH-visible path -- the only one `core.browse.remote_directory_error` validates and the
+    only one the §10.2 containment check and §11 scan ever read; `kind`/`client_path`/`source`
+    are provenance the settings UI carries so a re-detect can tell a manual row and an already-
+    resolved translation apart from a fresh proposal, never inputs this API validates against
+    each other.
+    """
+
+    path: str = Field(max_length=MAX_PATH_LEN)
+    # The role this path plays (`core.clients.models.BasePathKind`) -- decides deletion
+    # semantics (spec §10.5): freeing a `content` root that is hardlinked from a seeding
+    # torrent frees nothing; freeing a `working` root frees the space and kills the seed.
+    # `unknown` is the honest default for a manually-added path no connector ever classified.
+    kind: Literal["content", "working", "unknown"] = "unknown"
+    # This path as the *client itself* sees it, when it differs from `path` -- mirrors
+    # `path_queue.arr_visible_path` (migration 018), inverted: `path` is the SSH-visible/
+    # authoritative side here, `client_path` is the foreign view kept only for display and
+    # diagnosis. `None` = no translation needed -- the client and lftpweb agree.
+    client_path: str | None = Field(default=None, max_length=MAX_PATH_LEN)
+    # Whether this row came from detection (the client's own `list_base_paths` answer,
+    # SSH-verified) or was typed by hand via the manual-add escape hatch. Lets a re-detect
+    # leave manual rows -- and any translation the user already supplied for a detected one --
+    # alone rather than clobbering them.
+    source: Literal["detected", "manual"] = "manual"
+
+
+class DownloadClientBasePathOut(DownloadClientBasePathIn):
+    id: int
+
+
+class DownloadClientCategoryIn(BaseModel):
+    """Three-state (finding #15, 2026-08-23,
+    prompts/2026-08-23-category-tristate-and-exclusion.md): a category is **bound** (`queue_id`
+    set), **explicitly excluded** ("not used by this instance," `excluded=True`), or
+    **undecided** (neither -- the only state the unattributed-clients banner should ever warn
+    about). Before this, "not used" and "never looked at" were the same on-disk state
+    (`queue_id=None`), so a user who deliberately dismissed a category the client reports got
+    nagged about it forever, with no way to record the decision.
+    """
+
+    # `min_length=1`: a blank category must be **rejected visibly** (a 422), never silently
+    # saved or silently dropped -- the exact defect class (#11b/#11c, then repeated at the
+    # "Add category" escape hatch this task restores) this control has already been rebuilt once
+    # to eliminate. The redesigned control never produces a blank string on its own (no free-text
+    # field for a detected/guessed row); this is defense-in-depth for the one place a blank
+    # string can still originate, the manual-add box, whose own frontend validation already
+    # refuses to submit one.
+    category: str = Field(max_length=MAX_NAME_LEN, min_length=1)
+    # `None` = not bound to a queue -- either undecided or explicitly excluded, see `excluded`
+    # below for which. Distinct from the mapping not existing at all (spec §8.3).
+    queue_id: int | None = None
+    # Migration 030, mirrors `DownloadClientBasePathIn.source` exactly, for the identical reason:
+    # whether this row was produced by detection (the client's own `list_categories` answer, or
+    # the base-path-arithmetic fallback) or typed by hand via the "Add category" escape hatch
+    # restored by this task -- rTorrent's `list_categories` is DERIVED (it can only report labels
+    # *currently in use*), so a category that will exist later (e.g. "ar-movies" before the first
+    # movie is grabbed) can never be detected, and the prior redesign removed the only way to
+    # enter one. `'client'` is the default so every row saved before this column existed reads as
+    # what it always was -- system-produced, never free-typed (findings #11b/#11c already
+    # eliminated that possibility).
+    source: Literal["client", "manual"] = "client"
+    # Migration 031 (finding #15/#16): "not used by this instance," saved explicitly rather than
+    # inferred from `queue_id` being empty. **This is a safety boundary, not merely a UI
+    # preference** (finding #16) -- `core/disk_review.py.run_scan` resolves an excluded category
+    # into an excluded path wherever it can (SAB: `<content base path>/<category>`) and, where it
+    # can't (rTorrent's `content_path` is unrelated to any category folder), fails closed by
+    # suppressing debris for that client's entire declared base path rather than guessing. Mutually
+    # exclusive with `queue_id` -- a row is never both bound and excluded, enforced below rather
+    # than by a table-level CHECK (SQLite's `ADD COLUMN` cannot add a cross-column constraint
+    # without a full table rebuild).
+    excluded: bool = False
+
+    @model_validator(mode="after")
+    def _queue_id_and_excluded_are_mutually_exclusive(self) -> "DownloadClientCategoryIn":
+        if self.excluded and self.queue_id is not None:
+            raise ValueError(
+                "a category cannot be both bound to a queue and marked "
+                "'not used by this instance' -- pick one"
+            )
+        return self
+
+
+class DownloadClientCategoryOut(BaseModel):
+    id: int
+    category: str
+    queue_id: int | None = None
+    source: Literal["client", "manual"] = "client"
+    excluded: bool = False
+    # Migration 032 (2026-08-23, prompts/2026-08-23-auto-add-categories-default-excluded.md):
+    # when `core.clientsync.persist_observed_categories` first recorded this category -- `None`
+    # for anything that predates this migration, was typed by hand, or survived a Settings save
+    # (`api/settings_clients.py._replace_categories` carries a pre-existing row's own value
+    # forward; a save's own brand-new row gets `None`, since the user just typed it themselves).
+    # `ClientsTab.tsx` compares this against `DownloadClientOut.categories_acknowledged_at` to
+    # decide whether a row counts toward the "N new since you last looked" signal.
+    first_seen_at: str | None = None
+
+
+class DownloadClientExcludedPathIn(BaseModel):
+    """One path (or sub-path) never scanned, never proposed as debris, and never inside §10.2's
+    delete containment boundary on this client's behalf (migration 031, finding #16, this task).
+    **The enforceable primitive** the task's own instruction asked for: a category exclusion is
+    only ever a convenience that *resolves into* a path like this one at scan time
+    (`core/disk_review.py.run_scan`); this is the direct, always-available expression of "this
+    tree belongs to the other lftpweb instance sharing this seedbox," and the only thing that
+    works when a client's category has no relationship to any path at all (rTorrent).
+    """
+
+    path: str = Field(max_length=MAX_PATH_LEN)
+
+
+class DownloadClientExcludedPathOut(DownloadClientExcludedPathIn):
+    id: int
+
+
+class DownloadClientIn(BaseModel):
+    """A create/update request for one download-client instance.
+
+    `config` carries **every** key the connector's own declared `config_schema` names --
+    secret and non-secret alike (spec §8.1: "each connector declares its own connection-form
+    schema"), unlike `ArrInstanceIn`'s fixed `base_url`/`api_key` pair. `api/settings_clients.py`
+    splits it against the registered connector's schema at request time: non-secret values go to
+    `config_json` verbatim, secret values are encrypted into `secret_enc` (`core/crypto.py`,
+    identical mechanism to `ArrInstanceIn.api_key`). A secret key **absent** from this dict on an
+    update keeps whatever is already stored for that key -- the same "unchanged must not mean
+    cleared" rule `ArrInstanceIn.api_key`/`HostIn.password` already follow, generalized from one
+    named field to however many secret keys a given connector's schema declares.
+    """
+
+    name: str = Field(max_length=MAX_NAME_LEN)
+    client_type: str = Field(max_length=MAX_NAME_LEN)
+    config: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = False
+    base_paths: list[DownloadClientBasePathIn] = Field(default_factory=list)
+    categories: list[DownloadClientCategoryIn] = Field(default_factory=list)
+    # Migration 031, finding #16 -- see `DownloadClientExcludedPathIn`'s own docstring.
+    excluded_paths: list[DownloadClientExcludedPathIn] = Field(default_factory=list)
+
+
+class DownloadClientOut(BaseModel):
+    id: int
+    name: str
+    client_type: str
+    # Non-secret config only -- never the secret sub-values, in any form (mirrors
+    # `ArrInstanceOut.has_api_key`, generalized to "does this instance have a secret on file" for
+    # a schema that may name more than one secret key).
+    config: dict[str, Any]
+    has_secret: bool
+    enabled: bool
+    # The probed capability layer (spec §4.1), as `core.clients.base.CapabilitySet` projects to
+    # JSON in `api/settings_clients.py`. `None` = never successfully probed.
+    capabilities: dict[str, Any] | None = None
+    capabilities_probed_at: str | None = None
+    version: str | None = None
+    base_paths: list[DownloadClientBasePathOut]
+    categories: list[DownloadClientCategoryOut]
+    # Migration 031, finding #16 -- see `DownloadClientExcludedPathIn`'s own docstring.
+    excluded_paths: list[DownloadClientExcludedPathOut] = []
+    created_at: str
+    updated_at: str
+    # The poller's own last-pass status (migration 029, finding #2, 2026-08-23) -- distinct from
+    # `has_secret`/`capabilities`/`version` above, which reflect the last manual **Test** click.
+    # `None`/`None`/`None`/`None` = never actually polled yet (a disabled instance, or one just
+    # created and not yet reached by `core.clientsync.ClientSyncScheduler`'s next pass) --
+    # deliberately not defaulted to a false "healthy" reading. `last_poll_message` is `core.
+    # clientsync._FAILURE_VERB`'s own wording on a failure ("rejected the configured
+    # credential", "unreachable", ...), `None` on success. `last_success_at` is the positive
+    # signal this finding asked for -- independent of `last_poll_at`/`last_poll_ok`, which
+    # describe only the *most recent* attempt, so a currently-failing instance that worked
+    # yesterday still shows when it last actually worked.
+    last_poll_at: str | None = None
+    last_poll_ok: bool | None = None
+    last_poll_message: str | None = None
+    last_success_at: str | None = None
+    # Migration 030 (this task): the last successful Test's own `detected_categories` (spec
+    # §8.3), persisted alongside the instance rather than living only in the settings page's own
+    # `testResults[editingId]` React state -- before this, re-opening a saved instance for edit
+    # in a fresh session showed an empty "never tested" hint even though a previous session's
+    # Test had reported real data (finding #14's own follow-up: "the previous round chose to
+    # reword the hint instead of persisting; on the user's evidence that was the wrong call").
+    # Both `None` until the first successful Test after this migration -- an existing install
+    # reads exactly as "never tested" until then. Refreshed on every successful
+    # `POST /clients/{id}/test`, the same call that already refreshes `capabilities`/`version`.
+    detected_categories: list[str] | None = None
+    detected_categories_at: str | None = None
+    # Migration 031 (this task, Part 3): "derive the per-client 'do you even need this control'
+    # copy from OBSERVED attribution counts ... never from client_type." Written every poll pass
+    # (`core.clientsync.ClientSyncScheduler._update_preflight`) -- `attribution_sample_size` is
+    # how many of this pass's transfers had something to attribute (a `content_path` or a
+    # `category`); `attribution_matched_by_path` is how many of those needed no category mapping
+    # at all, because their own `content_path` already matched a queue. Both `None` until the
+    # poller's first pass after this migration -- the settings page renders "not yet observed,"
+    # never a fabricated "0 of 0." The frontend copy this drives (`lib/clientAttribution.ts`) has
+    # no `client_type` branch anywhere -- SABnzbd and rTorrent read identically true or false
+    # sentences from these same two numbers.
+    attribution_sample_size: int | None = None
+    attribution_matched_by_path: int | None = None
+    # Migration 032 (2026-08-23) -- the other half of the "new since you last looked" signal
+    # (`DownloadClientCategoryOut.first_seen_at`'s own docstring). Stamped by
+    # `POST /api/settings/clients/{id}/acknowledge-categories`, fired the moment a person opens
+    # this instance for edit -- no separate button, no confirmation. `None` = never acknowledged,
+    # so every observed category with a `first_seen_at` counts as new until the instance is
+    # first opened.
+    categories_acknowledged_at: str | None = None
+
+
+class DetectedBasePathOut(BaseModel):
+    """One entry in `DownloadClientTestResponse.detected_base_paths` (spec §8.2 correction,
+    migration 028) -- what the connector's own `list_base_paths` reported, and whether lftpweb
+    can see it at the same path over SSH. **Detection proposes; it never saves** -- turning one
+    of these into a saved `DownloadClientBasePathIn` (accepting it, or supplying the SSH-visible
+    equivalent for a `not_found` one) is a separate, explicit save the settings UI performs.
+    """
+
+    client_path: str
+    kind: Literal["content", "working", "unknown"]
+    # `verified` -- lftpweb sees it at the same path. `not_found` -- the seedbox clearly
+    # reports it missing or not a directory: the namespace mismatch, detected rather than asked
+    # about. `unverified` -- the stat failed for any other reason (permission, protocol, no SSH
+    # connection to try at all). **`not_found` and `unverified` are deliberately distinct** --
+    # collapsing them would tell a user their path is wrong when lftpweb simply could not look
+    # (`core.browse.remote_directory_error`'s own docstring draws this exact line).
+    state: Literal["verified", "not_found", "unverified"]
+    # The SSH-home expansion of a `~`/relative `client_path`, pre-filled as a suggestion in the
+    # settings UI's `not_found`/`unverified` box -- never applied automatically (spec §8.2
+    # correction, finding #1, 2026-08-23). `None` for an already-absolute `client_path`, or when
+    # nothing honest could be offered (`core.clients.detection._resolve_tilde_candidate`).
+    resolved_candidate: str | None = None
+
+
+class DownloadClientTestResponse(BaseModel):
+    """`POST /api/settings/clients/{id}/test` -- the `ArrTestResponse` shape, widened with the
+    resolved capability set (spec §4.1) test-connection persists. `capabilities` reflects
+    whatever is now on file after this call -- unchanged from before the call for
+    `ClientUnreachable`/`ClientError` (spec §4.2: a transport failure changes no capability),
+    narrowed by exactly one degraded key for `CapabilityUnavailable`, and reset to the
+    connector's static declaration on a fresh success (layer 3 is cleared by the next successful
+    probe, spec §4.1).
+
+    `detected_base_paths` is only ever populated on a fresh success (spec §8.2 correction) --
+    `[]` on any failed test (detection never runs against a connector that couldn't even be
+    reached) and `[]` for a connector that doesn't declare `list_base_paths`, which is not an
+    error either.
+
+    `detected_categories` follows the identical rule (spec §8.3, joined 2026-08-23,
+    prompts/2026-08-23-category-binding-redesign.md) -- the client's own reported category
+    names, `[]` on any failed test or for a connector that doesn't declare `list_categories`
+    (accepting derived). Unlike base paths, a category has nothing to SSH-verify, so this is a
+    bare name list rather than a per-entry state.
+    """
+
+    ok: bool
+    error_class: str | None
+    message: str
+    version: str | None = None
+    capabilities: dict[str, Any] | None = None
+    detected_base_paths: list[DetectedBasePathOut] = Field(default_factory=list)
+    detected_categories: list[str] = Field(default_factory=list)
+
+
+# --- The disk review scan (docs/download-client-framework-spec.md §11, stage 4 of #18) -------
+#
+# `POST /api/disk-review/scan` (`api/disk_review.py`, `core/disk_review.py`) -- review-only,
+# manual trigger, deletes nothing. Labelled piles plus the "why nothing was proposed here"
+# surface (`skipped_base_paths`) named rather than silently absorbed, a per-claim `torrents`
+# summary, and a per-client `clients` roster (2026-08-24, this task, spec §11.4 -- the governing
+# principle: exclusion is a delete-safety boundary, not a visibility boundary).
+
+
+class DiskReviewDebrisOut(BaseModel):
+    root: str
+    rel_path: str
+    abs_path: str
+    size: int
+    mtime: float
+    inode: int | None
+    nlink: int | None
+    link_paths: list[str] = Field(default_factory=list)
+
+
+class DiskReviewSeedingEstateOut(BaseModel):
+    """`claimed_transfer_id`/`claimed_transfer_name`/`claimed_content_path` (2026-08-23, finding
+    #7) -- the claim's own torrent identity, so the frontend can roll these files up by torrent
+    (`lib/diskReview.ts.groupSeedingEstateByTorrent`) rather than listing bare files -- a
+    display-layer grouping only; `core/disk_review.py.reconcile()` itself still resolves this per
+    file, unchanged (inode accounting is inherently per-file, spec §11.1b).
+
+    `attribution`/`claim_key` (2026-08-24, this task) -- see `core.disk_review.SeedingEstateEntry`
+    's own docstring. `attribution` is one of `"bound"` / `"excluded"` / `"undecided"`; a claim
+    tagged `"excluded"` appearing here (rather than being hidden) is this task's own point, not a
+    bug -- see `DiskReviewScanResponse`'s own docstring.
+    """
+
+    root: str
+    rel_path: str
+    abs_path: str
+    size: int
+    claimed_by_client_id: int
+    claimed_by_client_name: str
+    claimed_transfer_id: str
+    claimed_transfer_name: str
+    claimed_content_path: str
+    attribution: str
+    claim_key: str
+
+
+class DiskReviewExcludedContentOut(BaseModel):
+    """The fourth pile, 2026-08-24 (this task, spec §11.4) -- one on-disk file under an excluded
+    path with no claim currently covering it. See `core.disk_review.ExcludedContentEntry`'s own
+    docstring for the full reasoning: this is what makes the "the other lftpweb instance's client
+    dropped its history entry" moment visible instead of silent. Never selectable, never debris,
+    never counted toward a reclaim total -- `excluded_path` names which excluded root matched, so
+    its absence from every other pile is explained rather than merely felt.
+    """
+
+    root: str
+    rel_path: str
+    abs_path: str
+    size: int
+    excluded_path: str
+    link_paths: list[str] = Field(default_factory=list)
+
+
+class DiskReviewSkippedBasePathOut(BaseModel):
+    root: str
+    reason: str
+
+
+class DiskReviewUnclaimedOut(BaseModel):
+    """The third pile (finding #17, 2026-08-23) -- one genuinely unclaimed file under a root
+    where some client's excluded category could not be resolved to a path. Shown, not counted --
+    see `core.disk_review.UnclaimedItem`'s own docstring for the full reasoning, including why a
+    file claimed by an excluded category never appears here (or anywhere) at all. Same shape as
+    `DiskReviewDebrisOut` plus `reason`, so the frontend can group and reclaim-total it the same
+    way (`lib/diskReview.ts`) -- but it is never selectable through the ordinary debris flow.
+    """
+
+    root: str
+    rel_path: str
+    abs_path: str
+    size: int
+    mtime: float
+    inode: int | None
+    nlink: int | None
+    link_paths: list[str] = Field(default_factory=list)
+    reason: str
+
+
+class DiskReviewTorrentOut(BaseModel):
+    """One row per claim, 2026-08-24 (this task, spec §11.4) -- supersedes the retired
+    `DiskReviewBrokenSeedOut`/`broken_seeds` (a broken seed is exactly `missing_on_disk=True`
+    here). See `core.disk_review.TorrentEntry`'s own docstring for the full reasoning behind
+    every field, in particular why `size_bytes`/`uploaded_bytes`/`ratio`/`seed_time_s` are `None`
+    rather than `0` whenever the reporting client doesn't declare the equivalent capability
+    (every SABnzbd row's `ratio`/`uploaded_bytes`/`seed_time_s`, per `USENET_BASELINE`) and why
+    `file_count`/`size_on_disk` are `None` rather than `0` whenever the claim's own root was
+    never walked, or the claim itself reported no `content_path` at all.
+
+    `claim_key` matches `DiskReviewSeedingEstateOut.claim_key` -- the join key the frontend uses
+    to roll a torrent's own on-disk files up under its summary row without a second fetch.
+    """
+
+    client_id: int
+    transfer_id: str
+    transfer_name: str
+    content_path: str | None
+    category: str | None
+    attribution: str
+    size_bytes: int | None
+    uploaded_bytes: int | None
+    ratio: float | None
+    seed_time_s: int | None
+    added_at: str | None
+    raw_status: str | None
+    phase: str | None
+    file_count: int | None
+    size_on_disk: int | None
+    missing_on_disk: bool
+    claim_key: str
+
+
+class DiskReviewClientFailureOut(BaseModel):
+    client_id: int
+    client_name: str
+    reason: str
+
+
+class DiskReviewClientOut(BaseModel):
+    """One row per **enabled** `download_client` instance, 2026-08-24 (this task, spec §11.4) --
+    the roster the review page sections by. See `core.disk_review.ClientSummary`'s own docstring
+    for the full reasoning, in particular why `capabilities` is a flat `Field name -> support
+    level` mapping rather than the typed `CapabilitySet`: the frontend's only use for it is a
+    capability-driven column set (spec §17.2's "the UI is driven by the declaration, never by the
+    client's name" -- `client_type` is display metadata only, never a branch condition), and a
+    flat string mapping is all that decision needs. Empty for a client never successfully probed.
+    """
+
+    client_id: int
+    name: str
+    client_type: str
+    reachable: bool
+    failure_reason: str | None
+    capabilities: dict[str, str] = Field(default_factory=dict)
+
+
+class DiskReviewScanResponse(BaseModel):
+    """The whole scan result. `debris` is the only selectable pile; `seeding_estate` is shown
+    for visibility only, `unclaimed` (finding #17) is shown but gated off the ordinary
+    select-and-remove flow (spec §11.1d), and `excluded_content` (2026-08-24, this task) is
+    shown but never selectable either -- see each pile's own `*Out` docstring.
+
+    **2026-08-24, this task -- the governing principle this whole shape follows: exclusion is a
+    delete-safety boundary, not a visibility boundary.** A claim whose category is marked "not
+    used by this instance" is no longer dropped before it can appear anywhere; its files show up
+    in `seeding_estate` tagged `attribution="excluded"`, and its own row in `torrents` can be
+    reported `missing_on_disk` like any other claim. None of this touches what may ever be
+    deleted -- `core.disk_review.is_authorized_delete_target` still receives the same resolved
+    excluded-path set and still refuses everything under it, unconditionally.
+
+    `torrents` and `clients` are new the same day -- see `DiskReviewTorrentOut`/`DiskReviewClientOut`
+    's own docstrings. `total_debris_bytes` is the naive sum-of-sizes (every candidate,
+    unselected) -- the link-aware total for an actual *selection* is a client-side computation
+    (`freed_bytes` in `core/disk_review.py`, mirrored in the frontend) since selection is never
+    persisted server-side at this stage.
+    """
+
+    debris: list[DiskReviewDebrisOut] = Field(default_factory=list)
+    seeding_estate: list[DiskReviewSeedingEstateOut] = Field(default_factory=list)
+    skipped_base_paths: list[DiskReviewSkippedBasePathOut] = Field(default_factory=list)
+    # 2026-08-23, finding #17 -- see `DiskReviewUnclaimedOut`'s own docstring for how this differs
+    # from `skipped_base_paths` above, and why it replaced the earlier bare-count field.
+    unclaimed: list[DiskReviewUnclaimedOut] = Field(default_factory=list)
+    # The fourth pile, 2026-08-24 (this task) -- see `DiskReviewExcludedContentOut`'s own
+    # docstring.
+    excluded_content: list[DiskReviewExcludedContentOut] = Field(default_factory=list)
+    # One row per claim, 2026-08-24 (this task) -- see `DiskReviewTorrentOut`'s own docstring.
+    # Supersedes the retired `broken_seeds` field entirely.
+    torrents: list[DiskReviewTorrentOut] = Field(default_factory=list)
+    # The per-client roster, 2026-08-24 (this task) -- see `DiskReviewClientOut`'s own docstring.
+    clients: list[DiskReviewClientOut] = Field(default_factory=list)
+    client_failures: list[DiskReviewClientFailureOut] = Field(default_factory=list)
+    scanned_at: str
 
 
 # --- Support bundle (Settings -> Logs, 2026-08-17) ---------------------------------------

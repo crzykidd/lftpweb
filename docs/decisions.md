@@ -6,6 +6,2392 @@ leaving the reasoning only in a commit message.
 
 ---
 
+## 2026-11-27 — Client attribution matches by path index, not a nested scan
+
+`prompts/done/2026-11-27-f4-client-attribution-event-loop-stall.md` (test finding F4).
+
+1. **Cause.** `_write_client_attribution` ran every reported transfer (1,005 from rTorrent)
+   against every candidate item (~3,000) through `_client_content_path_matches`: ~3 M pure-Python
+   calls per poll on the event loop, freezing the server for ~5 s.
+2. **Fix.** Index candidates once by normalised item path (with query-order position); per
+   transfer, look up `content_path` and each component-boundary ancestor. Winner is the lowest
+   query-order position not already matched this pass, so results are identical to the old loop.
+3. **Guard.** A randomised/adversarial equivalence test against the old algorithm (kept as a
+   test-only oracle) plus a 3,000 x 1,000 timing test (0.46 s -> 0.007 s locally).
+4. **Left alone.** `_attribution_sample` and `_update_preflight` match against enabled queues
+   (a handful), `finished_transfers` is linear; none is O(n x m) at scale.
+
+## 2026-11-27 — Vanished `REMOTE_ONLY` rows resolve to `REMOVED_BOTH`, on fresh full scans only
+
+`prompts/done/2026-11-27-f3-vanished-remote-only-ghosts.md` (test finding F3).
+
+1. **Cause.** `_persist`'s vanished sweep left a `REMOTE_ONLY` row that was in neither tree
+   "exactly as it was", so it never changed again. SAB `_UNPACK_<name>` folders left 197 ghosts,
+   plus 4 real releases.
+2. **Fix.** A new branch resolves them to `REMOVED_BOTH`, the existing "gone from both sides"
+   state; no new `state` value. Terminal rows are not published, so Files drops them (History
+   still sees them). Nested rows resolve each by its own `prev_state`.
+3. **Gated by an explicit `remote_fresh` parameter**, not inferred from `fingerprints` or
+   `partial_scan`. `scan_queue` passes `not scan_warning`; the local-only pass leaves it False
+   because its remote tree is cached. A failed scan raises before `_persist`; an unhealthy mount
+   also blocks it. This rejects the older "REMOTE_ONLY drops off an unrelated scan" worry in
+   `mount_sentinel._VANISHED_FALLBACK_PREV_STATES` only for fresh complete evidence.
+4. **No migration.** Existing ghosts are in `previous` and absent from both trees, so the next
+   full scan resolves them.
+5. **Known imprecision.** The Local facet says "removed_by_us" for any `REMOVED_BOTH`, including
+   these never-downloaded rows. They are not shown on Files, so no distinct reason was added.
+6. **Rejected:** deleting the rows outright (loses History, and the rest of the code treats
+   `REMOVED_BOTH` as the one "gone" bucket).
+
+---
+
+## 2026-11-27 — Preflight retires finished downloads on a positive signal; responses are gzipped
+
+`prompts/done/2026-11-27-preflight-retire-finished-and-gzip.md` (test findings F1, F2 part 1).
+
+1. **A positive terminal signal is safe to act on; a missing row is not.** `PreflightHold` exists
+   because a blank SABnzbd queue response looks identical to "everything finished" (the v0.2.4
+   incident), so *absence* must only age out. But a record the client actually returned with a
+   `COMPLETED`/`SEEDING`/`FAILED` phase is a statement, not a gap: a blank, partial or failed
+   response cannot contain one. `core/clientsync.py` therefore passes the `client_id`s this pass
+   reported in those phases as `retired` to `PreflightHold.update`, dropping their rows at once
+   instead of after `PREFLIGHT_HOLD_S`. Post-processing history entries (Verifying/Extracting) are
+   not terminal and keep updating the row. Derived from the phase model, no connector names.
+2. **`GZipMiddleware(minimum_size=1000)` is added last, so it is outermost.** It only touches the
+   outgoing response; the proxy, guard, security-header and auth layers see requests unchanged.
+   Starlette already skips non-HTTP scopes (WebSockets), responses with their own
+   `Content-Encoding`, 206s, `text/event-stream` and zip/gzip/image content types, and compresses
+   only when the request says `Accept-Encoding: gzip`, so the image's plain `curl` healthcheck
+   still gets identity. No `StreamingResponse` exists in the app; the only `FileResponse`s are the
+   SPA files, log download and backup download, all safe to compress.
+
+---
+
+## 2026-11-27 — D3 (CI image scanning, SBOM, supply-chain hygiene) declined
+
+The user will run trivy by hand from time to time instead of adding it to CI. Nothing from D3 was
+done (no scan job, SBOM/provenance, cache-from change or dev-dependency bumps). The manual check
+is the one the audit used: trivy 0.76.2 invoked by digest
+`ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb`,
+never by tag (see `private_data/security-audit-2026-11-26.md` for the provenance checks and the
+2026 trivy compromise that makes the pin matter).
+
+---
+
+## 2026-11-27 — Small auth and proxy hardening, non-breaking (audit batch C5)
+
+`prompts/done/2026-11-27-c5-auth-proxy-hardening.md` (audit F9, F10, F11, F14). Same rule as C3 and
+C4: an upgrade that changes nothing keeps working exactly as before.
+
+1. **Docs are gated, not removed.** `/docs`, `/redoc`, `/openapi.json` and `/docs/oauth2-redirect`
+   go through `AuthMiddleware` like `/api/`. Unauthenticated gets the same 401 JSON as the API:
+   the SPA shell is always public and renders its own login, so there is no server-side login page
+   to redirect to. `none` mode is open as before. One difference worth knowing: in `proxy` mode
+   they now also need a trusted peer and the identity header, as the API already did.
+2. **Trusted proxies live in the app, not the Dockerfile `CMD`.** `LFTPWEB_TRUSTED_PROXIES` wraps
+   uvicorn's `ProxyHeadersMiddleware` (`middleware.TrustedProxyMiddleware`) rather than adding
+   `--forwarded-allow-ips` to the `CMD`. Reasons: testable with `TestClient`, works outside Docker,
+   and the image and its smoke test are untouched. Unset is a pure pass-through. Uvicorn's own
+   built-in default (trust `127.0.0.1`) is unchanged and still applies underneath. Rejected: an
+   entrypoint that turns the env var into a flag (untestable, Docker-only).
+3. **Proxy auth mode keeps judging the socket peer.** Rewriting `scope["client"]` would have made
+   `proxy` mode's trusted-CIDR check test the forwarded client, quietly changing what it trusts
+   when someone sets the new env var. The real peer is kept in `scope["lftpweb_peer"]` and both
+   proxy-mode checks (middleware and `/api/auth/session`) read it.
+4. **Invalid entries are dropped, `*` is allowed but warned about.** A bad entry is logged and
+   ignored (trusts fewer peers, never more); `*` logs a startup WARNING and is documented unsafe.
+5. **No per-username limiter.** With one admin account, a per-username bucket lets an attacker lock
+   the admin out by failing on purpose. The limiter stays per client address; behind a proxy that
+   address is now the real client.
+6. **`current_password` on `PUT /api/settings/auth`.** Required only when `password` is the
+   effective mode and the request replaces the password or switches away from `password`. Not
+   required for first-time enabling, with no user row, or while `none`/`proxy` is effective, which
+   is also what keeps `LFTPWEB_AUTH_MODE=none` working as the forgot-password lever. Same
+   `verify_password` as `POST /password`; wrong guesses count against the login limiter's bucket,
+   and a blocked bucket answers 429. Missing is 422, wrong is 401 (as `POST /password`). No confirm
+   dialog: the Settings → Auth form shows a "Current password" field when switching away from
+   password mode and sends it; the server error shows inline.
+
+---
+
+## 2026-11-27 — A stored secret is only sent to the endpoint it was saved for (audit batch C4)
+
+`prompts/done/2026-11-27-c4-secrets-cannot-be-redirected.md` (audit §3 F6). Secrets are write-only
+and "blank means keep", so someone who could only write settings could change a URL or address,
+leave the secret blank, and have the stored one sent to a server they run. Fixed under the user's
+non-breaking rule for `0.4.0`: an upgrade that changes nothing must keep working.
+
+1. **What counts as identity** (`core/endpoint_identity.py`). URL: scheme, lowercased host, port
+   with the default filled in (80/443), credentials embedded in the URL, path without a trailing
+   slash, query. rTorrent's `rpc_path` is appended, because its credentials go to
+   `<base_url><rpc_path>`. SSH host: lowercased address, port, username. Download clients also
+   compare the connector type (a SABnzbd key must not be reused as an rTorrent password). Not
+   identity: display name, `kind`, enabled flags, rTorrent's username (same server, same
+   credential destination).
+2. **Why the path is included.** A different path on one host can be a different service behind a
+   reverse proxy (`/sabnzbd` vs `/other`), and it is where the secret actually goes. Rejected:
+   host-only, which would let an attacker with a path-routing proxy in front redirect a key.
+3. **Why trivial edits are normalised.** A trailing slash, hostname case, explicit `:80`/`:443`
+   and stray whitespace do not move the endpoint, and refusing them would make an upgrade ask
+   users for secrets they have no reason to retype. Stored configs are never rewritten, only
+   compared. An unparseable URL falls back to its stripped text, so a change still counts.
+4. **Where it is enforced.** Download-client `PUT` (covers test-on-save: refused before the
+   connection test), *arr `PUT`, seedbox `PUT` and `POST /host/test` with an override. Error:
+   422 with a string `detail` naming the field, matching each endpoint's existing 422s, and no
+   outbound call. Checked, no flaw: `POST /clients/{id}/test` and `POST /arr/{id}/test` take no
+   override body so they only use the stored endpoint; key-auth hosts send no secret. One
+   existing test asserted the old behaviour (address change, blank password, kept) and was
+   changed to a rename.
+5. **Client-side hint does not block.** The forms mark the secret field required (`aria-required`,
+   not the native `required`, so the browser never blocks a save) with an inline reason, using the
+   same normalisation in TypeScript. If the two ever disagree, the server's 422 is shown; the
+   server is the only gate. No confirm dialog, per the user's fewer-clicks preference.
+6. **Gap, named.** Someone with settings write can still replace a secret or point an endpoint at
+   their own server by *supplying* a secret; that is configuration, not recovery.
+
+---
+
+## 2026-11-27 — C3 reworked to be non-breaking on upgrade
+
+`prompts/done/2026-11-27-c3-make-non-breaking.md`. The user's rule for `0.4.0`: an existing
+install that upgrades and changes nothing must keep working. Three parts of the first C3 broke it;
+this supersedes items 2, 3 and the spawn-time half of 4 in the 2026-11-26 entry below.
+
+1. **Header requirement -> cross-site refusal.** Requiring `X-Requested-With` 403'd every script,
+   API-key caller and tab left open across the upgrade. Now only what a browser positively marks
+   cross-site is refused: `X-Requested-With` present -> allow; `Sec-Fetch-Site`
+   `same-origin`/`none` allow, `cross-site`/`same-site` refuse; else an `Origin` that matches
+   neither `Host`, `X-Forwarded-Host` nor the allow-list (or `null`) refuse; else allow.
+   `Sec-Fetch-Site` is computed by the browser, so a Host-rewriting proxy can't break it and a
+   stale tab sends `same-origin`. `password` mode's CSRF token is byte-for-byte pre-C3. Rejected:
+   leaving the requirement with a grace period (still a breaking default). Gaps, named in README:
+   a browser sending neither header on a POST is unprotected; plain-HTTP non-localhost origins may
+   get no `Sec-Fetch-Site` (not "potentially trustworthy"), leaving the `Origin` rule.
+   `tests/conftest.py`'s header-injecting `TestClient` was removed: tests now look like curl.
+2. **Hold -> skip-and-report.** Holding every transfer for a stored bad `extra_lftp_settings`
+   value turned a harmless upgrade into a stopped queue. Write-time 422 stays (it only affects
+   someone editing the field). At spawn the conforming lines are rendered (same re-quoting) and the
+   rest dropped; `/api/health.lftp_settings_ignored` (renamed from `lftp_settings_error`) and the
+   banner say how many and the first reason; one WARNING per distinct stored value. The risk the
+   first design cited (a rate limit sharing a line with bad text silently vanishing) is real but
+   now visible; judged better than a stopped queue, and lines are judged individually.
+3. **WebSocket Origin comparison is opt-in.** Origin vs Host breaks live updates behind a proxy
+   that rewrites Host. With `LFTPWEB_ALLOWED_HOSTS` set (the user opted in to naming hosts) the
+   Origin check stays. Unset: close 4403 only on `Sec-Fetch-Site` `cross-site`/`same-site`; absent
+   header -> allow, WARNING once per distinct mismatching Origin. Fetch Metadata spec lists
+   `websocket` as a `Sec-Fetch-Mode` value and appends the headers in the generic fetch algorithm
+   (to potentially trustworthy URLs only); neither MDN nor the spec states it outright for
+   handshakes, so this relies on that implication. Wrongly relying on it only means a cross-site
+   WebSocket isn't refused (logged), never a false refusal.
+
+---
+
+## 2026-11-26 — Network-exposure hardening for every auth mode (audit batch C3)
+
+`prompts/done/2026-11-26-c3-network-exposure-hardening.md` (audit §3 F2, F12, F13).
+
+**Problem.** In `none` (the default) and `proxy` mode nothing stopped a cross-site request: a
+bodiless `POST /api/items/{id}/delete` is a CORS simple request and deleted local items; no Host
+check meant DNS rebinding gave any website a LAN user visits same-origin access; the WebSocket
+had no Origin check; `extra_lftp_settings` went into every rc file verbatim (`!cmd` = shell); the
+host address was only validated at spawn.
+
+**Decisions** (1 and 2 were the user's; the rest are this task's):
+
+1. **Host allow-list, permissive by default** — `LFTPWEB_ALLOWED_HOSTS`. Unset accepts any Host,
+   with one startup WARNING in `none`/`proxy` mode and an app-shell banner. Set, any other Host
+   gets 403 naming the env var, on every path and in every mode. **Wildcards: a leading `*.`
+   only** (subdomains, not the apex) — cheap, and safe against rebinding because an attacker
+   can't place their page under your domain; any other `*` makes the entry invalid. Invalid
+   entries are logged and ignored, never fatal (a crash loop is a worse lock-out than a 403 that
+   names the fix); set-but-all-invalid still enforces (loopback only), never "allow all".
+   `localhost`/`127.0.0.1`/`::1` always pass — a rebound page sends the attacker's name, never
+   these, and the HEALTHCHECK uses `127.0.0.1`. The allow-list checks `Host` only, never
+   `X-Forwarded-Host`: a same-origin (rebound) `fetch` can set that header.
+   **Banner placement: the app shell**, not Settings → Auth. The audience is default-`none`
+   installs whose owners may never open that tab; one amber line, no dismiss (house style),
+   gone the moment the env var is set or the mode is `password`. Not shown in `password` mode:
+   a rebound origin can't use lftpweb's cookie.
+2. **`X-Requested-With` required on every mutating `/api/` request, every mode.** Presence only;
+   the value is ignored. Applies to the public login/logout routes and to `X-API-Key` callers
+   too — one rule, nothing to audit. **In `password` mode both the header and the CSRF token are
+   required.** Rejected: "either satisfies" — it makes the rule mode-dependent, and the token
+   check covers only session requests (not login/logout, not the no-user-yet open state), so the
+   header would still be needed for those anyway. There is no `CORSMiddleware` (grepped), so a
+   preflight for the header gets a 405/401 with no `Access-Control-Allow-*` and the browser
+   never sends the real request (asserted by test). The frontend sends the header on every
+   request, reads included, from one `requestHeaders()` builder. Tests' own `TestClient`s get it
+   from a `tests/conftest.py` subclass, because they exercise the UI's requests.
+3. **WebSocket Origin.** If present it must match the handshake's `Host` (default ports by
+   scheme), its `X-Forwarded-Host`, or an allow-listed name; otherwise close 4403. Accepting
+   `X-Forwarded-Host` is safe here (and only here) because a browser cannot add headers to a
+   WebSocket handshake; it keeps reverse proxies that rewrite Host working, and the Vite dev
+   proxy (`changeOrigin`) now sets `xfwd: true` for the same reason. **A missing Origin is
+   allowed**: every browser sends one, so its absence is a non-browser client that already has
+   network access — full control via plain HTTP in `none` mode, and still gated by
+   `AuthMiddleware` in the other modes. Refusing it would buy nothing. No Origin check on plain
+   HTTP: the custom header already covers mutations.
+4. **`extra_lftp_settings`: an allow-list of exact names, not a deny-list of typed text.**
+   lftp accepts any unambiguous abbreviation (`set n:tim 30` sets `net:timeout`; verified), so
+   a deny-list matched against what the user typed is bypassed by abbreviating. The allow-list is
+   lftp 4.9.3's full `set -a` name list from the shipped image (260 names; no `torrent:*` — the
+   image doesn't load that module), minus a researched deny set: settings that run a program
+   (`sftp:`/`fish:connect-program`, `xfer:verify-command`, and `xfer:verify`, which enables it),
+   run lftp commands on an event (all `cmd:at-*`), run a program on the seedbox
+   (`sftp:server-program`, `fish:shell`), load code (`module:path`), write an arbitrary file or
+   redirect downloads (`log:file`, `xfer:destination-directory`), or leak the password into the
+   job's stored output (`cmd:trace` — verified to echo `open -u user,PASSWORD`; `log:enabled`).
+   `xfer:temp-file-name`/`xfer:backup-suffix` refuse `/`. Every other known key stays
+   overridable, so the deliberate "override a colliding lftpweb default" ability is intact.
+   Lines: blank and `#` lines dropped, optional trailing `;`, value tokenised POSIX-style and
+   joined with spaces like lftp's own `set`, no `; & | !` or CR/NUL in a value even though
+   re-quoting would neutralise them (defence in depth, and no transfer setting needs them).
+   Every accepted line is **re-emitted** as `set <key> '<value>';` via `_lftp_quote`. A test
+   pins the list against the local binary so a version bump can't drift it silently.
+   **Spawn time: hold every transfer** (like `credentials_need_reentry`), log once per
+   transition, `/api/health.lftp_settings_error`, an app-shell banner linking to Settings →
+   Transfer; resumes on its own after a valid save. Rejected: dropping bad lines with a warning
+   (a rate limit on the same line as the bad text silently vanishes — a weakened transfer);
+   failing the job (suppresses every admitted item, each needing a manual retry after the fix).
+   Write time: 422 naming the first bad line. GET still returns a stored bad value (the
+   validator is input-only) so the page that fixes it can load.
+5. **`HostIn.address`** validated with `lftp.is_valid_address` (the one `ADDRESS_RE`), 422.
+   A bracketed `[v6]` stays refused, exactly as C1's spawn check refused it. `HostTestRequest`
+   is not checked: Test connection uses asyncssh, not lftp/ssh argv. Stored values aren't
+   migrated; they already fail clearly at spawn.
+6. **Proxy mode's CSRF** is item 2's header (F13), proven by test.
+
+**Inbound non-browser callers checked:** none legitimate. The HEALTHCHECK is a `GET` on
+loopback; there are no webhook routes; the support bundle is a UI `fetch`. `X-API-Key` scripts
+(none exist, per the user) now need the header.
+
+**Cost.** An install behind a reverse proxy that rewrites `Host` without forwarding it, with the
+allow-list unset, loses the live WebSocket until the proxy preserves Host (or the public name is
+listed). A browser tab still running a pre-upgrade bundle gets 403 on its first change until
+reloaded. A stored extra-settings value that isn't plain `set` lines now holds transfers until
+it is fixed.
+
+---
+
+## 2026-11-26 — The shipped compose file binds the UI to loopback
+
+`prompts/done/2026-11-26-compose-loopback-default.md` (security audit §3 F2).
+
+**Decision.** `docker-compose.yml` publishes `"127.0.0.1:8087:8087"` rather than `"8087:8087"`.
+
+**Why.** Fresh installs default to `none` auth, which the audit showed is full control for anyone
+who can reach the port. A shipped default should not be network-reachable until the operator
+chooses that.
+
+**Rejected.** Leaving all interfaces and only documenting how to narrow it (what the earlier G1
+docs change did): the unsafe state remained the default and relied on the operator reading.
+
+**Cost.** Someone browsing from another machine without a reverse proxy must edit one line
+(a specific LAN address is preferred). Documented in README, the in-app quick start and the
+changelog. `docker-compose.dev.yml` and `docker-compose.test.yml` are unchanged.
+
+---
+
+## 2026-11-26 — Archives are listed and refused before extraction; one directory per archive
+
+`prompts/done/2026-11-26-c2-extraction-hardening.md` (audit batch C2, F4/F8).
+
+**Problem.** Containment was checked only after *all* archives in an item had been extracted into
+one shared staging directory (`find_escaping_path`), so a symlink planted by archive 1 could be
+written through by archive 2 before any check ran; hardlink members were not considered at all
+(`resolve()` only follows symlinks); `unrar` ran without `-ol-`.
+
+**Decision.** (1) Every archive is listed before extraction and the whole item is refused —
+`EXTRACT_FAILED`, nothing written — if any member is absolute, has a `..` component (backslash
+normalised), is a symlink or a hardlink (rar: any `Type` other than `File`/`Directory`). Fails
+closed on an unparseable listing. (2) One fresh work directory per archive, merged into staging
+only after its own post-check (`find_escaping_path` + any symlink + any `st_nlink > 1` file + any
+special file). (3) `unrar -ol-`.
+
+**Why refuse link-bearing archives rather than skip the links.** Legitimate scene/P2P releases
+essentially never contain symlinks or hardlinks; an archive that does is either broken or hostile,
+and there is no way to tell a harmless link from a staged write-through without semantics (what
+does the next archive do?). Skipping would also leave a *partially* extracted release that looks
+complete to an *arr watching the tree. Refusing is the one policy that is both simple and
+conservative. A user who hits it should extract that archive by hand (`7z x` / `unrar x -ola`
+into a scratch directory, inspect it, move it into place) — the `_FAILED_` directory is not
+created for a refusal, so the archive itself is untouched next to its siblings.
+
+**Measured (7-Zip 26.00 host, 26.06 image; unrar 7.20b3 host, 7.23 image).** `7zz x` has no
+switch that stops link creation on extraction: `-snl`/`-snh` are store-side only (extracting a
+symlink zip with or without them yields a real symlink; an absolute target is rewritten under the
+output dir and dangles; a bare `..` target is skipped with "Dangerous link path was ignored", which is a heuristic
+not a boundary). So for `7zz` the listing refusal and the
+post-check are the only guards. `7zz l -slt` reports links as `Symbolic Link = <target>` /
+`Hard Link = <path>` and `Mode = l...` for tar, but for zip/7z there is no such field — only
+`Attributes = ... lrwxrwxrwx` — so both are checked. `unrar lta` prints `Type: Unix symbolic
+link` / `Hard link` / `File reference` / `Windows symbolic link` / `NTFS junction point` plus
+`Target:`; anything but `File`/`Directory` is refused. **`unrar l` without `-v` lists only the
+head volume** — a symlink carried by volume 2 of a set is invisible without it (reproduced), so
+the listing uses `-v`. `-ol-` really skips symlinks (7.20 and 7.23) but does *not* stop rar
+hardlinks/file references, which extract as real hardlinks — the listing refusal covers them.
+
+**Rejected.** Listing via Python's `zipfile`/`tarfile` (a second parser that can disagree with the
+extractor about what is in the archive); skipping instead of refusing links (above); checking only
+after extraction (the original bug); creating the per-archive directory as a `_UNPACK_<name>.N`
+*sibling* — the orphan-debris sweep derives an owning item from the name and could reap it mid-run,
+so the work directory lives inside the item's own `_UNPACK_` staging directory instead.
+
+**Known gaps, named.** The listing and the extractor are the same binary reading the same bytes,
+but they are two passes (no TOCTOU defence beyond the post-check). Compound `.tar.xz` etc. are
+decompressed three times (outer list, inner list, extract) — fine for releases, slow for a
+multi-GB tarball. A zip/7z hardlink (7z `-snh`) has no listing field, so only the post-check
+(`st_nlink > 1`) catches it. A member name containing a newline cannot be told apart in the `-slt`
+text format in general; 7-Zip printed it as `_` for the tar case measured here, and the parser additionally
+refuses any record whose field order or repeated keys show injected lines. Passworded rar with
+header encryption is exercised only by the listing-with-password path, not by a real fixture
+(no `rar` compressor on the dev host).
+
+---
+
+## 2026-11-26 — 7-Zip and unrar built from upstream source; base re-pinned; apk upgrade
+
+`prompts/done/2026-11-26-d1d2-image-refresh-and-extractors.md` (audit batches D1 + D2,
+`private_data/security-audit-2026-11-26.md` F3/F4/F5/F7/F17).
+
+**Decision.** `7zz` is built from the official 7-Zip source (`ip7z/7zip` GitHub release 26.06,
+`7z2606-src.tar.xz`, `makefile.gcc` in `CPP/7zip/Bundles/Alone2`, static libstdc++) in a
+`sevenzip-builder` stage; Alpine's `7zip` package is dropped from both runtime and dev. `unrar`
+stays a source build, bumped to tarball `unrarsrc-7.2.7`, which is **UnRAR 7.23 final**.
+
+**Why not an Alpine edge package.** The alternative was pinning `7zip` from `edge/community`
+(26.06 there). Rejected: mixing edge into a 3.24 image pulls edge's musl/libstdc++ ABI along with
+it or risks a half-upgrade, adds an unpinned moving repository to a build whose point is pinned
+inputs, and gives no integrity anchor beyond "whatever edge has today". A tarball with a pinned
+sha256 is reproducible and fails loudly. Cost: we now own the build and must bump it.
+
+**Version-string traps.** unrar's tarball number does not map to its banner: `7.2.3` = "7.20 beta
+3", `7.2.4` = 7.20, `7.2.5`/`7.2.6` = 7.21 beta/final, `7.2.7` = 7.23 final, `7.3.1`/`7.3.2` =
+"7.30 beta 1/2". The newest file on rarlab.com (7.3.2) is a beta, so the newest *final* is used,
+and the Dockerfile build step **fails if the banner is not `UNRAR 7.23 freeware`** -- bump the
+banner string deliberately with the version. 7.2.7 is still hosted but no longer linked from
+rar_add.htm; if it ever disappears, pick the newest final then and re-check version.hpp
+(`RARVER_BETA 0`).
+
+**Hash provenance.** 7-Zip: 7-zip.org's download page links the GitHub release assets (and
+hosts no 26.06 source of its own); the pinned sha256 was computed from a download and equals the
+digest GitHub's releases API reports for the asset. unrar: computed from the download from
+rarlab.com; rarlab publishes no checksum, so there is no independent cross-check.
+
+**To bump.** 7-Zip: set `SEVENZIP_VERSION` and `SEVENZIP_SHA256` (download the
+`7zNNNN-src.tar.xz` asset, `sha256sum`, compare with `gh api repos/ip7z/7zip/releases/tags/<v>`
+asset `digest`). unrar: download candidate tarballs, read `unrar/version.hpp`, pick the newest
+with `RARVER_BETA 0`, set both ARGs and the banner assertion. Then build and run `7zz i` /
+`unrar` in the image.
+
+**Upstream 7zz has a RAR decoder** (`7zz i` lists Rar, Rar5, Rar1-3), unlike Alpine's build.
+lftpweb still sends rar to `unrar`; the 2026-08-12 rule stands: assert in the built image what
+each binary decodes, never assume from a package name. Licensing is in `NOTICE`.
+
+**Base.** Both `FROM python:3.13-alpine@sha256:...` lines now pin `9ef1a599...` (Alpine 3.24.4,
+Python 3.13.18). `apk upgrade --no-cache` runs in `python-base` and the runtime stage so
+Alpine fixes newer than the pinned digest land; a stale CI `apk add` layer cache is batch D3.
+
+---
+
+## 2026-11-26 — lftp quoting: measure the grammar, refuse what cannot be quoted
+
+`prompts/done/2026-11-26-c1-lftp-quoting.md` (security audit F1 / batch C1). `_lftp_quote` quoted
+POSIX-style (`'` to `'\''`) on the belief that lftp's tokenizer "follows shell-like quoting
+conventions". It does not, and a remote filename could therefore end its quoted word and run a
+`!` shell command; auto-queue made that reachable with no click. A string-form test
+(`tests/test_lftp.py`) had pinned the wrong behavior in place.
+
+**Measured against lftp 4.9.3** (host binary and the shipped image's binary are the same
+version; `lftp -c` and `source`d rc behave identically):
+
+- Inside `'...'` a backslash IS an escape: `\\` is one backslash, `\'` is one quote, and a
+  backslash before anything else is kept. The POSIX idiom `'\''` therefore closes the quote
+  after the backslash; a name ending in `\` escapes the closing quote and swallows the next
+  argument (`-o <local>`).
+- Literal inside single quotes: `# ; & | ! $` backtick `* ? [ ] { } ~`, space, tab, `"`,
+  VT/FF, non-ASCII. Inside `"..."`: `\"` and `\\` escape, `$`/backtick are literal.
+- A newline ends the command even inside quotes; CR is not preserved reliably in a sourced
+  file; NUL cannot be in an argv.
+- `pget` and `mirror` do **not** glob-expand their arguments (verified with decoy files, locally
+  and over the fake seedbox's sftp), so `*`, `?`, `[ab]` name the literal file. No globbing
+  fix was needed.
+- `pget` reads a leading `-` as an option; every path we pass is absolute, so not reachable.
+- lftp passes the host to `ssh` positionally, so an address like `-oProxyCommand=...` is an
+  option-injection; and `sftp:connect-program` is split into argv by lftp itself (no shell).
+
+**Decisions.**
+1. Escape `\` and `'`; **refuse** newline, CR and NUL (`UnsafeLftpValueError`, job fails
+   `UNSAFE_PATH` before spawn, item suppressed like every other permanent failure). Rejected:
+   escaping them. lftp ends a command at a newline even inside quotes, so there is no spelling
+   that round-trips, and a name with a line break is far likelier hostile than real.
+2. Same treatment for every other interpolation: the `open` URL is quoted, the connect program
+   is built as an argv and `shlex.join`ed then double-quoted, the host address is regex-validated
+   (no leading `-`, no whitespace/quotes/`;`). Validation lives in `build_rc_text`, so a bad
+   address fails the spawn (`SPAWN_FAILED`) rather than only being caught at the settings API;
+   API-level validation of the host form was left for batch C3.
+3. **CI:** the test job already installs `lftp` and brings up the fake seedbox, and its skip-guard
+   already fails the job if the seedbox-gated tests skip. `tests/test_lftp_quoting.py` asserts
+   the binary exists (fails, never skips); `tests/test_lftp_quoting_e2e.py` uses the same
+   seedbox-reachable skip reason the guard greps for. No workflow change was needed.
+
+---
+
+## 2026-08-31 — closing the gap named the same day: a fourth Preflight banner for a client with zero bindings, derived from the exact predicate that already gates it
+
+`prompts/done/2026-08-31-surface-inert-download-clients.md`, the follow-up the entry directly
+below named and deliberately deferred: *"Not fixed here, and deliberately so ... telling them
+apart from inside the UI ... belongs to a separate task."* `GET /api/queue/preflight` gains a
+fourth field, `unbound_clients` (`PreflightUnboundClientOut`) — every **enabled** download-client
+instance for which `api/jobs.py.get_preflight`'s own "is this client's source configured" query
+returns no rows, rendered as a fourth `PreflightBox.tsx` banner: *"SABnzbd-ultracc: connected, but
+nothing is bound to a queue yet, so it isn't contributing any downloads (4 categories observed,
+all excluded) — bind a category to a queue."*
+
+**The one correctness requirement, honored by construction rather than by discipline:** the
+handoff prompt named "derive it from the identical predicate `source_configured`'s client half
+already uses" as the single thing most likely to rot silently if gotten wrong — a second
+hand-written "is this client usable" rule would eventually disagree with what actually gates a
+Preflight row, in either direction, with nothing anywhere saying so. The implementation is a plain
+Python set difference, `all_enabled_client_ids - enabled_client_ids`, over the *same two query
+results* `source_configured`'s own client half and the `unattributed_clients` banner already
+compute a few lines above it in `get_preflight` — not a third query, not a rewritten predicate.
+`tests/test_preflight_api.py::test_unbound_clients_and_source_configureds_client_half_agree`
+recomputes the predicate independently, straight off the database, and asserts it against the
+endpoint's own response on every run — the invariant test the prompt required, so a future drift
+between the two fails loudly in CI instead of quietly starting a second version of the incident
+this task exists to prevent.
+
+**Scope held to exactly what the prompt drew, both directions.** Confirmed **not** to fire for a
+client with *some* bindings, however many of its other categories are excluded
+(`test_client_with_one_enabled_binding_is_not_reported_even_with_other_categories_excluded`) — that
+shape is §17.7's two-lftpwebs-one-seedbox safety boundary working as designed, and warning about it
+would reintroduce, from a different angle, the exact permanent-nag failure `unattributed_clients`
+was already corrected once to avoid (spec §8.3 round 6 point 5). Confirmed **not** to touch the
+exclusion default, migration 032, or `categories_acknowledged_at` — the default stays exactly what
+it was; only its resulting silence is fixed. The banner has no dismiss button and no
+acknowledgement, by explicit instruction: it is computed fresh from live configuration on every
+request, so it clears itself the instant a binding exists, and this project's own house style is
+fewer clicks, not more confirmation.
+
+**Wording avoided "inert"/"unbound" as user-facing labels**, per the prompt's own instruction —
+the banner states what's true (connected, nothing bound, contributing nothing) and what to do
+(bind a category to a queue), and never implies the exclusion default itself was a mistake. Plain
+"excluded" was kept rather than paraphrased into the disk-review page's "Not monitored here" —
+unlike that page's dedicated attribution vocabulary, "excluded" is already this app's own ordinary
+word for the state elsewhere (Settings → Clients' own category control, "Excluded content" on the
+disk review page itself), so introducing a second word for the identical fact here would be the
+inconsistency, not the fix.
+
+**Left alone, on purpose:** the disk review page, `core/disk_review.py`, `api/disk_review.py`,
+attribution/matching logic, and poller cadence — none of this task's scope, per its own explicit
+fence. No layout test was written for the third stacked banner (`GatedQueueBanner`,
+`UnattributedClientBanner`, `UnboundClientBanner` now all sit in the same `flex flex-col gap-2`
+parent) — jsdom performs no layout at all, and a test that can't see clipping would pass either
+way; `components/PreflightBox.tsx`'s own docstring says so in a comment rather than pretending to
+cover it, matching this codebase's established discipline for this exact class of bug.
+
+---
+
+## 2026-08-31 — a category recorded excluded is invisible to every diagnostic; the wire-level tell is the fastest way to find it again
+
+A live diagnosis on 2026-08-30/31 burned a long session before finding the cause. The user's own
+words: *"We need to make sure docs cover this well cause it gets confusing."* SABnzbd was polling
+fine (`last_poll_ok: true`, every field `native`), but **every one of its categories was
+`excluded: true, queue_id: null`** — migration 032's "every newly observed category defaults to
+excluded" rule (§8.3 round 6) doing exactly what it was built to do, with nobody having yet gone
+to Settings → Clients to bind and un-exclude any of them. Consequences, none of which announced
+themselves: zero Preflight rows from the client; Preflight still showed the same releases because
+Sonarr tracked them independently, `source: "arr"`, `contributors: []`; progress refreshed on the
+*arr's cadence, reading as freezing then jumping; SABnzbd's global pause never appeared; the
+download-client row icon never appeared; and `unattributed_clients`/`gated_queues` stayed empty
+the whole time, because §8.3 round 5's own banner-quieting fix deliberately filters an excluded
+category out of that count — correct for its actual purpose (a second lftpweb instance's own
+categories on a shared seedbox) and indistinguishable, from inside the app, from this instance's
+own categories simply never having been configured.
+
+**Why it took so long: every cadence measured correct, while the real question — did the client
+produce a row at all — was never asked.** The investigation kept re-checking *arr poll intervals,
+Preflight's own poll interval, and the settle-gate skip's timing, all of which were working exactly
+as designed, because the symptom (progress jumping instead of moving smoothly) looks exactly like
+a cadence problem. It is one, but one layer downstream of the actual fault: there was no client row
+in the merge for any cadence question to apply to. The fix, once found, was two clicks (bind
+`ar-tv`/`ar-movies` to their queues, un-exclude them) — rows immediately became
+`source: "client"`, `contributors: ['arr', 'client']`, moving every ~5s.
+
+**The first thing to check next time a client "isn't updating": the wire-level tell, not the
+timing.**
+
+| Client contributing | `source` | `contributors` |
+|---|---|---|
+| yes | `"client"` | `['arr', 'client']` |
+| no | `"arr"` | `[]` |
+
+`source: "arr"` with an empty `contributors` means the client is contributing nothing to that row
+— check Settings → Clients for an excluded, unbound category — *before* looking at any poll
+interval or cadence setting. Documented in `README.md` (a user-facing troubleshooting entry and a
+"Known gaps" line), `docs/download-client-framework-spec.md` §8.3's new round 7 correction and
+§9.2, and `DESIGN.md` §17.5. **Deliberately not fixed here**: no UI banner for this specific case,
+no change to round 6's exclusion default, no surfacing of excluded categories in
+`unattributed_clients` — any of those would blur back together the two states round 6 built to
+keep separate, and are a separate task.
+
+---
+
+## 2026-08-30 — SABnzbd's global pause overrides only the download-side phases, never a blanket phase override
+
+`prompts/done/2026-08-30-sab-global-pause.md`. The user's own words: *"I notice we don't pick up
+the pause status on sab... so when we refresh we should show sab as paused for the item."*
+`core/clients/sabnzbd.py.list_transfers` mapped only each queue slot's own `status` string; it
+never read `mode=queue`'s top-level `paused` boolean (a sibling of `slots`). SABnzbd's main pause
+button pauses the whole queue without touching any individual slot's `status`, so every slot kept
+reporting `Downloading`/`Queued` and lftpweb faithfully drew a stopped queue as still downloading.
+
+**Rejected: a blanket override of every phase to `PAUSED` while the queue is globally paused.**
+Vendor docs describe the global pause as gating new data fetch, not the post-download pipeline —
+an item that is `Extracting`, `Verifying`, `Repairing`, `Moving`, or running a post-processing
+script keeps doing exactly that while the queue-wide pause is on. A blanket override would have
+been actively wrong for those phases, not merely imprecise, so the override in
+`_transfer_from_queue_slot` is scoped to exactly the two phases that mean "would be pulling
+article data right now if not paused": `QUEUED` and `DOWNLOADING` (`_PAUSABLE_DOWNLOAD_PHASES`).
+A slot already reporting `PAUSED` on its own is unaffected either way.
+
+**The top-level `paused` flag is doc-derived, UNVERIFIED against a live SABnzbd** — same
+discipline this module's every other constant already follows (see its own module docstring and
+`docs/download-client-framework-spec.md` §13.4, now row 14). `_is_queue_paused` reads it
+tolerantly: only the literal `True` counts as paused; a missing key, `None`, or any other shape
+reads as "not paused," never a raise.
+
+**`raw_status` stays untouched — the display fix lives in `core/clientsync.py`, not the
+connector.** `Transfer.raw_status` is contractually the client's own word, verbatim, so the
+override only ever changes the normalized `phase`. That alone doesn't fix what the user actually
+sees: `_update_preflight` was setting `status_label=transfer.raw_status` directly, so a
+globally-paused item whose `raw_status` still says `"Downloading"` would still read that way on
+the Preflight row. Fixed with a new `_preflight_status_label` helper keyed off
+`transfer.phase is TransferPhase.PAUSED` — never off `client_type`/`source_kind` (spec §4.4/§5.1
+forbid client-name branching) — so the fix is connector-agnostic by construction: an rTorrent
+torrent individually paused (`raw_status == "paused"` already) gets the identical, correct
+treatment for free, and the helper's "already says paused" check leaves it untouched rather than
+double-wording it. Wording chosen: `"Paused (<raw_status>)"` when there's a non-empty, not-already-
+paused `raw_status` to append (e.g. `"Paused (Downloading)"`), bare `"Paused"` otherwise — states
+the fact the user asked for without discarding what the item would otherwise be doing.
+
+Scope fence held deliberately narrow: `_HISTORY_PHASE_MAP` and the history/unpacking mapping are
+untouched — a separate, open question about SABnzbd's unpacking behaviour is waiting on live API
+captures from the user's own instance, and widening either phase map on a guess is exactly the
+failure mode the module's own `UNVERIFIED` warnings exist to prevent.
+
+---
+
+## 2026-08-30 — the Files tree reads the download client per-item off the wire; the *arr kind stays queue-resolved, and the two are not unified
+
+`prompts/2026-08-30-client-chip-on-files-tree.md`. The user's own ask, a same-day follow-up to the
+Transfers/History row icon above: *"We should show the chip for SAB in all if it was a SAB
+process."* The Files tree (`FileTree.tsx`) already draws an *arr chip (`ArrRowChip`) beside the
+state chip, and it would have been natural to give the new download-client chip
+(`ClientBrandMark`) the identical shape: thread `instanceKind` down from `FilesPage.tsx` as a
+prop, the way `arrInstanceName`/`arrInstanceKind` already are. **Rejected, on purpose, and named
+directly in this task's own handoff prompt as the trap most likely to be walked into by analogy.**
+
+The two fields are not the same kind of fact. `FileNode` has never carried an *arr *kind* of its
+own — only `arr_status`/`arr_status_at`, which record the *arr's per-item verdict, not which
+Sonarr/Radarr *instance* produced it. Which instance is bound is a fact about the *queue*
+(`path_queue.arr_instance_id`), so `FilesPage.tsx` has to resolve it separately (`GET
+/api/settings/arr`) and hand it down. The download-client kind has no such indirection to
+replicate: `item.download_client_id` is a column on the item itself (migration 033), already
+joined to `download_client.name`/`client_type` and published on the wire as
+`client_instance_name`/`client_instance_kind` — the identical field names `JobOut`/`HistoryJobOut`
+already carry for the Transfers/History chip (`core/queue.py.list_jobs`'s own docstring), now also
+joined in `core/itemview.py.item_view` via the two callers that already add extra `LEFT JOIN`s
+(`core/engine.py._project`, `api/files.py.get_files`) — the identical `_optional`-on-a-join shape
+`deleted_archive_at` already established, not the plain-column shape `arr_status` uses. Threading
+a prop for a fact `entry` already carries would be adding indirection to solve a problem that does
+not exist here; `FileTree.tsx` reads `entry.client_instance_name`/`entry.client_instance_kind`
+directly and `FilesPage.tsx` is untouched by this task.
+
+**A dedicated `'client'` column, not a shared box with `'arr'`.** The 44px-wide `'arr'` column
+(`lib/fileTree.ts.RESIZABLE_COLUMNS`) was sized for exactly one short badge. Cramming a second
+independently-sized chip into the same fixed-width, `overflow-hidden` span would silently clip on
+a real screen while every test still passed — jsdom performs no layout at all, and this exact
+component has already produced two such bugs (an `overflow-hidden` wrapper clipping a wide row, a
+`w-full` crushing a sibling chip; DESIGN.md §17: "two separate bugs in this feature were pure
+layout problems invisible to every test in the repo"). A second `RESIZABLE_COLUMNS` entry costs
+nothing — the header, drag handle, and saved-width persistence are already driven generically off
+that list for every entry in it — and can't crush its neighbor. Untested for layout for the same
+jsdom reason every other chip on this row is.
+
+---
+
+## 2026-08-30 — persist which client fetched an item, forward-only; a kind→label switch is not the client-name branching rule
+
+`prompts/2026-08-30-downloader-icon-on-rows.md`, migration 033. The user's own ask: *"add another
+icon to the list, right next to the ARR icon. We should show the SAB or rtorrent icon based on
+what downloader was used."* Two decisions worth recording.
+
+**Persisted once, forward-only — rejected the live-resolve alternative.** The match itself already
+existed and was thrown away every pass (`core/settle.py.find_client_completion`'s own
+`content_path`↔item-remote-path check, computed purely to decide whether to skip the settle wait).
+The alternative considered was answering "who fetched this" at *read* time instead — re-running
+that same match against the poller's own in-memory transfer cache whenever a row is rendered,
+rather than writing anything to `item`. Rejected: SABnzbd and rTorrent both age old jobs out of
+their own history/queue (`docs/download-client-framework-spec.md` §9.1), so a live-resolve would
+make a History row's icon silently vanish the moment the client forgets a job lftpweb still
+remembers forever — a flickering, storage-dependent fact masquerading as a stable one. Persisting
+once means the icon is either right or absent, never flickering, at the cost this task's own
+handoff prompt states plainly rather than hides: every item downloaded before migration 033
+shipped has no recorded client and never will. No backfill was written to guess one — a backfill
+would have to re-run the same live match this decision just rejected as unstable, against
+whatever the poller's cache happens to hold *today*, and stamp that guess as if it had been
+recorded at download time.
+
+**Where the write happens was the highest-risk decision in this task, and is recorded here because
+it is easy to get wrong by analogy.** `core/settle.py.find_client_completion`/`find_client_failure`
+already do almost the exact match needed, and it would have been natural to add the persisting
+write inside their existing callers (`core/autoqueue.py.on_scan`). Both of those call sites sit
+behind a user-facing toggle (`SettleSettings.client_skip_enabled`, `WithholdSettings.enabled`) that
+is off for some installs — writing from either would make the row icon's mere presence silently
+depend on a setting that has nothing to do with it. Written instead from
+`core/clientsync.py.ClientSyncScheduler._update_preflight`, the one call in this subsystem that
+runs unconditionally on every successful poll pass, and proven with a test that explicitly sets
+`client_skip_enabled` off and shows the write still happens
+(`tests/test_clientsync.py::test_client_attribution_is_written_independent_of_client_skip_enabled_off`).
+
+**A `kind → logo`/`kind → label` switch is not the client-name branching
+`docs/download-client-framework-spec.md` §4.4/§5.1 forbid.** That rule is about *behaviour* —
+capability gating, field support, what gets sent over the wire — and exists so a connector's own
+declared capabilities stay the single source of truth for what it can do. `ArrBrandMark`
+(`components/LifecycleIcons.tsx`) already switches on `kind === 'sonarr'` to choose a logo, and
+this task's `ClientBrandMark` does the identical thing for `client_instance_kind`; picking a
+picture (or, here, a short text label — simple-icons ships no `sabnzbd`/`rtorrent` mark, checked
+directly against the dataset rather than assumed) has never been "deciding what the product does."
+Recorded so a future reader does not "fix" either switch into a capability lookup.
+
+---
+
+## 2026-08-29 — widen the fast-tick `_full_estate` merge unconditionally, and add a shorter poll cadence while an instance has Preflight work
+
+`prompts/done/2026-08-29-preflight-poll-freshness.md`. The user's own framing: *"when things are
+in preflight we should update from SAB or rtorrent more often."* Two defects in `core/
+clientsync.py`, fixed together.
+
+**Defect 1 was two stacked misses, not one -- the phase filter alone would not have fixed it.**
+Commit `cc5f75d` (the day before) widened `settle.FINISHED_TRANSFER_PHASES` to `{COMPLETED,
+SEEDING}` because rTorrent classifies a finished, actively-seeding torrent as `SEEDING`, never
+`COMPLETED`. The fast-tick merge into `_full_estate` -- a third hand-restated copy of "what
+counts as terminal" -- was not updated to match, which reading the handoff prompt in isolation
+suggested was the whole bug. **It was not**: the merge also only ran `elif cheap_history:`, i.e.
+only for a `NATIVE`-history connector (SABnzbd) -- `Operation.LIST_HISTORY` is `DERIVED` for
+rTorrent, so `cheap_history` is always `False` for it, and the merge branch never executed on a
+fast tick for rTorrent *regardless of the phase filter*. Confirmed empirically before fixing
+either half: a regression test built against `tests/fake_rtorrent.py` (a real torrent transitioning
+from downloading to seeding between two `run_once` passes) failed against the phase-filter-only
+fix, because the `elif cheap_history:` branch still never ran. **Fixed by widening the phase set
+(derived from `settle.FINISHED_TRANSFER_PHASES` plus `TransferPhase.FAILED`,
+`core/clientsync.py._MERGEABLE_TERMINAL_PHASES`) and by making the merge run on every non-slow-due
+tick unconditionally** (`elif cheap_history:` -> plain `else:`) -- the latter costs nothing extra,
+since `transfers` at that point is exactly what the tick already fetched (`active_only=True`
+alone for a `DERIVED`-history connector, plus `list_history()` for a `NATIVE` one); rTorrent's own
+`active_only=True` contract already reports `SEEDING` torrents (only `COMPLETED` is excluded), so
+no second call was ever needed to see it, only a place to put it once seen.
+
+**Circular import: none to resolve.** `core/clientsync.py` already imports `FINISHED_TRANSFER_
+PHASES` from `core/settle.py` (added the day before, for `finished_transfers()`); `core/settle.py`
+imports nothing from `core/clientsync.py`. The shared merge-filter constant
+(`_MERGEABLE_TERMINAL_PHASES`) is therefore defined in `clientsync.py` itself, built from the
+already-imported `FINISHED_TRANSFER_PHASES` plus a local `TransferPhase.FAILED` -- no new shared
+module, no cycle to design around.
+
+**Defect 2: `ACTIVE_POLL_INTERVAL_S` (4.0s) applies only to the fast, active-only call, only per
+instance, only while that instance currently has something in Preflight.** Picked as the midpoint
+of the user's own "~3-5s" suggestion, not independently re-derived. Trigger reuses `_update_
+preflight`'s own `seen` rows (`bool(seen)`, tracked in a new `_active_instances` set) rather than
+adding a second, independently-drifting notion of "busy," per the handoff prompt's own explicit
+instruction. `SLOW_INTERVAL_S` is untouched, on purpose -- Preflight's own data never comes from
+the full-estate call, so shortening the slow cadence would only add cost for no freshness gain.
+
+**This required a new per-instance due-check that did not exist before, which is a real behavior
+change beyond "add a constant."** Before this task, `_process_instance` had no internal notion of
+"is this instance due yet" outside the backoff ladder -- cadence was governed entirely by how
+often the *caller* invoked `run_once` (in production, `_loop`'s own `asyncio.sleep`). Speeding up
+only *some* instances therefore required `_loop` itself to wake up more often
+(`min(FAST_INTERVAL_S, ACTIVE_POLL_INTERVAL_S)`, replacing the old bare `FAST_INTERVAL_S` sleep)
+plus a new internal gate (`_last_active_poll_at`) so a quiet instance is not dragged along for
+free just because the loop now polls more frequently. **This broke one existing test**
+(`test_one_event_per_failure_transition_not_per_failed_pass`), which called `run_once` a bare
+`1.0`s after a recovery pass and expected an immediate second attempt -- under the new due-check,
+a quiet instance (empty queue, not in `_active_instances`) is not due again for a full
+`FAST_INTERVAL_S`, so that pass was being silently skipped rather than actually contacting the
+(now-failing) client. Fixed by changing the test's own offset to `scheduler.FAST_INTERVAL_S`,
+which is the correct new floor for a quiet instance, not a workaround -- the test's actual subject
+(one audit event per failure-kind transition) is unaffected.
+
+**The backoff ladder wins by construction, not by an added check.** The existing backoff
+short-circuit in `_process_instance` (`if backoff is not None and now < backoff.next_attempt_at:
+return`) already runs before anything this task added, so a backed-off instance is never polled
+faster merely because it has Preflight rows cached from before it broke -- tested explicitly
+anyway (`test_backoff_wins_over_the_active_poll_interval`) per the handoff prompt's own "this is
+the one interaction most likely to go wrong" instruction.
+
+---
+
+## 2026-08-29 — fold the client-shortened settle under the existing toggle, drop the window to 5s, delete the trust-only path, and default the toggle on
+
+`prompts/done/2026-08-29-settle-verify-under-existing-toggle.md`. Reworks the 2026-08-24 decision
+below, not a follow-on to it -- that task shipped the re-fingerprint verify as a *second*
+mechanism, default ON with no toggle of its own, alongside the older `client_skip_enabled` pure
+time-hold, still off by default. The user rejected both properties in the same breath: *"There is
+a toggle already for Skip the wait on a download client's own verdict. This setting should be the
+one that still does the 5s verify."* Four decisions worth recording, the fourth landing as a
+mid-task scope change once the first three made the reasoning explicit.
+
+**One toggle, one meaning: `client_skip_enabled` now gates the re-fingerprint verify directly,
+and gates nothing else.** `core/autoqueue.py.on_scan`'s pending-recheck registration (item 8 of
+that module's own docstring) now requires `settle_settings.client_skip_enabled` in addition to
+`settle_settings.enabled` -- with the toggle off, behavior is byte-identical to the ordinary
+settle gate: no registration, no ticker work, no remote I/O. **Rejected alternative: leave the
+re-fingerprint verify unconditional (as it shipped 2026-08-24) and repurpose `client_skip_enabled`
+for something else, or add a third setting.** Both were on the table implicitly in how the
+2026-08-24 version was built; both were rejected because the user's own framing was explicit
+about reusing the *existing* toggle for the *existing* meaning-shift, not about growing the
+settings surface -- "this setting should be the one," not "a setting."
+
+**5s, not 10s -- the user's own explicit instruction, overriding the 2026-08-24 pick.** The
+10s figure only ever justified itself as "the conservative end of the user's own 5-10 seconds
+range" for a *different* wait (`CLIENT_COMPLETION_HOLD_S`, see below); once that anchor is gone,
+there was no remaining argument for 10 over 5, and the user asked for 5 directly. **Also changed,
+not left equal by accident: `AutoQueue.RECHECK_TICK_S` drops from 5.0 to 2.5** (still exactly half
+of `CLIENT_RECHECK_INTERVAL_S`, preserving the 2:1 ratio the original 10s/5s pair used). Leaving
+the tick at 5.0 while the window dropped to 5.0 would have made the two equal -- `advance_pending_
+rechecks` only checks due-ness at its own tick boundaries, so an equal tick and window means the
+second fingerprint's due-check can land anywhere from just over one tick to just over two ticks
+after the first, i.e. "often close to 5s, but routinely rounding up to a full 10s" -- exactly
+doubling the wait a user who asked for "5 seconds" would observe on an unluckily-timed item.
+Halving the tick bounds the real observed window to 5.0-7.5s instead.
+
+**The old trust-only path is deleted outright, not kept as a degraded fallback.**
+`settle.CLIENT_COMPLETION_HOLD_S` and `client_completion_ready` -- a pure clock comparison that
+queued on a terminal verdict once it was merely old enough, no re-fingerprint at all -- are
+removed from `core/settle.py` entirely, along with the `on_scan` branch that called them and
+`AutoQueue._client_completion_first_seen`, the in-memory bookkeeping that existed only to feed
+that branch's fallback clock. **Rejected alternative: keep the time-hold as a degraded fallback
+for when the re-fingerprint verify can't run (no remote-scan capability, an unreachable host).**
+Rejected because that is precisely the shape the user's own words rule out -- "this setting
+should be the one that still does the 5s verify," not "verify when possible, otherwise trust the
+client's word after a delay." When the verify genuinely can't run, `AutoQueue.
+advance_pending_rechecks` already has the correct fallback: drop the pending entry and let the
+item fall back to the *ordinary settle gate*, never to trusting the client's verdict. There is no
+longer any code path in this subsystem that queues on a download client's word alone.
+
+**The toggle's own default flips from `False` to `True` -- a mid-task scope change, the user's
+own words: "yes, make it on by default since it verifies."** This was not part of the task's
+original brief (which only asked to fold the mechanism under the existing toggle at its existing,
+off, default) but was added once the first three decisions above made the underlying reasoning
+explicit: `client_skip_enabled`'s `False` default was earned by a real, specific risk -- the old
+time-hold trusting an unconfirmed SABnzbd/rTorrent status-mapping guess (spec §13.4 guess #2)
+enough to transfer a half-written directory on the strength of a string. That risk does not exist
+for the mechanism the flag now gates: a wrong or missing client verdict under the re-fingerprint
+verify costs nothing, because the ordinary settle gate keeps running underneath it regardless, so
+there is no longer a "wrong guess corrupts a transfer" failure mode for `False` to be protecting
+against. Every place in the codebase that reads or writes this default was updated to match --
+`core/settle.py.SettleSettings.client_skip_enabled`'s dataclass default, `load_settle_settings`'s
+own `data.get(..., True)` fallback for a stored blob that predates the field (so an install that
+has never touched this setting reads the *current* default, not one frozen from before 2026-08-23),
+`backend/lftpweb/models.py`'s `SettleSettingsOut`/`SettleSettingsIn`, and the frontend's own
+pre-fetch placeholder default in `TransferTab.tsx`. **This is, once again, a default-on behavior
+change for existing installs**, the same shape CHANGELOG.md already had to state plainly for the
+settle gate's own `enabled` default (2026-08-12) and for `move`-mode verification -- recorded
+there rather than only here.
+
+---
+
+## 2026-08-24 — the client-shortened settle: verify with a 10s re-fingerprint, ship it on, and leave the old skip alone
+
+`prompts/done/2026-08-24-client-shortened-settle.md`. The user's own framing: *"Once a client
+marks complete it should be 100% done with all work. So we should be good, but putting a short
+check allows us to verify."* Five decisions worth recording.
+
+**`SEEDING` now satisfies the settle-gate skip and the withhold gate's self-lift check, alongside
+`COMPLETED`.** The existing rule — "never let a queue-side status satisfy the gate" — is *not*
+being relaxed; it's being applied correctly. `core/clients/rtorrent.py._classify_token` maps a
+finished, actively-seeding torrent to `SEEDING`, not `COMPLETED` (`complete and is_active` reads
+"seeding"; a torrent only reaches `COMPLETED` once it stops being active, i.e. once it finishes
+seeding entirely, which for most setups is "never, until a ratio/time limit or a manual stop").
+Before this task, both the settle-gate skip and the withhold gate's own self-lift check filtered
+strictly to `COMPLETED`, which made them **structurally unreachable for the ordinary case of a
+seeding rTorrent torrent** — not a rare edge case, the normal outcome of a torrent finishing.
+**Rejected alternative: change `_classify_token`/`_RTORRENT_STATUS_MAP` so a complete, active
+torrent reports `COMPLETED`.** This was the handoff prompt's own explicit "wrong fix" to rule
+out: `SEEDING` is the correct phase for a complete, actively-seeding torrent everywhere else in
+the product (Preflight, the disk review scan), and making the connector lie about its own state
+just to satisfy one gate would be exactly the kind of `if client_type == "rtorrent"` special-
+casing §17 rule 6 forbids in spirit even without the literal branch. The fix belongs in what the
+gate *accepts*, not in what the connector *reports* — `find_client_completion` and
+`ClientSyncScheduler.completed_transfers` (renamed `finished_transfers`) now check
+`settle.FINISHED_TRANSFER_PHASES` (`COMPLETED` or `SEEDING`) instead of `COMPLETED` alone.
+`VERIFYING` stays excluded regardless — rTorrent's `hashing` overrides every other flag, so a
+torrent re-checking its own data is not known-good no matter what `complete`/`is_active` said a
+moment before.
+
+**The new client-shortened settle ships ON by default — the fifth reasoned exception to this
+project's "every new capability ships off" rule**, after `move`-mode forced verification, the
+phase 7 scheduled backup, the settle gate itself (`SettleSettings.enabled`), and "folder prefix
+during transfer" (2026-08-14, CHANGELOG.md). It earns the exception on the same grounds those
+four did, but for a reason specific to this feature: the existing `client_skip_enabled` shipped
+**off** because it trusts an unverified SABnzbd status mapping (spec §13.4 guess #2) with nothing
+behind that trust but a fixed time hold — a wrong guess there means transferring a half-written
+directory on the strength of a string. The client-shortened settle doesn't have that failure
+mode: it **verifies on the filesystem** before queuing anything, the identical fingerprint
+comparison the ordinary settle gate already trusts. A wrong or missing client verdict costs
+nothing under this mechanism — the ordinary ≥60s gate simply keeps running underneath it,
+exactly as it does today. There is deliberately no separate settings flag for this mechanism
+(unlike `client_skip_enabled`/`WithholdSettings.enabled`, which each have one because they need a
+way to be turned *on* once their underlying assumption is confirmed) — it is governed entirely by
+`SettleSettings.enabled` (the master switch for the settle gate as a whole) and by whether a
+download client is actually wired up; per this project's own "expose a knob once someone actually
+needs it different" habit (`core/settle.py.CLIENT_COMPLETION_HOLD_S`'s own precedent), a second
+toggle wasn't added speculatively ahead of any request for one.
+
+**Pending-recheck state is kept in memory, not persisted.** `AutoQueue._pending_recheck` (a
+`queue_id -> item_id -> _PendingClientRecheck` dict) never touches the database — a restart
+mid-recheck simply loses the in-flight fingerprint and timestamp, and the item falls back to the
+ordinary settle gate on the very next scan, which is the safe direction, not a data-loss risk.
+This is a deliberate reuse of the exact reasoning `AutoQueue._client_completion_first_seen`
+already established for the old skip's own completion-delay clock (2026-08-23), not a new
+argument. The "nothing may publish a state it did not read back from a table" invariant
+(`core/itemview.py`'s own docstring) governs *published item state* (what goes out over the
+WebSocket); this is internal gate bookkeeping that is never itself published, so the invariant
+doesn't apply to it, the same way it never applied to `_client_completion_first_seen` either.
+
+**The recheck runs on its own independent ~5s ticker (`AutoQueue.start`/`stop`/
+`_recheck_loop`), not on `core/engine.py`'s own scan cadence.** An item sitting at the settle
+gate with no job of its own yet does not qualify for `queue_is_active`'s fast ~5s local-only
+pass — that predicate's own `substate == 'settling'` branch only fires *after* a job has already
+run once, which this item, by definition, hasn't. Relying on `on_scan`'s own call cadence (up to
+`scan_interval_s`, default 30s, for a queue with nothing else active) for the two fingerprints
+this mechanism needs would mean the second one might not land for up to a full scan interval —
+defeating "roughly ten seconds" entirely, sometimes by 3x or more. **Rejected alternative:
+broaden `queue_is_active` to also cover an item with a pending client verdict**, so the existing
+fast local-only pass would pick up the cadence for free. Rejected because it reaches into
+`core/engine.py`'s own scan-cadence machinery for a need specific to one gate inside
+`AutoQueue`, and because the local-only pass explicitly never re-reads the remote
+(`_scan_queue_local_only`'s own docstring: `fingerprints=None`, "this pass never re-read the
+remote") — it exists to reconcile local-vs-cached-remote, not to re-fingerprint the remote side
+at all, so widening its trigger condition wouldn't even supply what this mechanism needs. A
+small, independent ticker — the same "several small schedulers, each with one narrow job" shape
+`ClientSyncScheduler`/`ArrSyncScheduler`/`BackupScheduler` already establish — keeps the concern
+local to `AutoQueue` and costs nothing when idle (`advance_pending_rechecks` does no I/O at all
+when `self._pending_recheck` is empty). The ticker fingerprints by scanning the item's **queue**
+remote root (`RemoteConnectionPool.scan`, the identical call `Engine.scan_queue` already makes),
+never a narrower per-item scan — reusing `settle.compute_fingerprints` exactly as it already
+works, with no file-vs-top-level-item special case of its own, and correctly handling a
+top-level item that is itself a bare file (which a `find <file> -mindepth 1` scan directly at the
+item would silently return nothing for).
+
+**Two overlapping mechanisms for one job, named as a gap rather than consolidated.** The user
+explicitly chose "default on, alongside the existing skip" over "replace the existing skip
+entirely" — `client_skip_enabled` and `CLIENT_COMPLETION_HOLD_S` stay exactly as they were, still
+off by default, still a pure time-hold with no re-fingerprint. The client-shortened settle is
+evaluated first in `on_scan`; the old skip is evaluated after, and only does anything for a
+queue where a user has explicitly switched it on. Both read from the same widened
+`finished_transfers()` candidates, so whichever converges first wins for a given item —
+`_enqueue_item` is idempotent, so this is never a double-queue risk, only a "which audit event
+gets written" question. Consolidating the two into one mechanism (the old skip is, in effect, a
+strictly-weaker-but-instant special case of the new one) is a deliberate follow-up someone should
+decide on purpose, not a side effect of this task — recorded in `README.md`'s "Known gaps."
+
+---
+
+## 2026-08-24 — disk review table: a global label filter, per-section sort, and "debris"/"unclaimed" become on-screen wording only
+
+`prompts/done/2026-08-24-disk-review-table-frontend.md`. Rebuilt the Disk review page around a
+section per download client, each a sortable/filterable torrent table driven by the backend's new
+`torrents`/`clients` shapes (`prompts/done/2026-08-24-disk-review-visibility-backend.md`). Four
+decisions worth recording:
+
+**The label filter is global, not per-section** — resolving the question the backend task above
+explicitly left open. The user's original ask was "finding content across the seedbox," which is
+a global question by nature; a per-section filter would need its own selection state times however
+many clients exist, for no benefit today, since there is exactly one seedbox host
+(`core/engine.py.load_host_config` is "single, v1") and a category name is a seedbox-wide concept,
+not a per-client one — the same category can appear on torrents from two different clients (SAB
+and rTorrent sharing a category convention), and a person asking "where is everything in
+`ar-music`" wants that answered across both at once, not filtered one section at a time.
+**Rejected alternative: per-section filter state.** Considered because it would let one section
+stay filtered while another doesn't, but that flexibility doesn't map to any question the user
+actually asked, and it interacts awkwardly with sort state already being per-section — two
+independent pieces of per-section state would make "why does this table look different from that
+one" harder to reason about for no payoff. Sort stays per-section regardless (`ClientSection`'s
+own local `useState`) — sorting is inherently a per-table concern (column headers only exist
+inside one section), unlike a label, which is a cross-cutting property of the data itself.
+
+**The label option list is a pure function of the full, unfiltered `torrents` array, never of
+whatever the current filter/view happens to show.** This is what satisfies "a label with no rows
+in the current scan must still appear in the list" — `lib/diskReviewSort.ts.getCategoryLabels`
+takes the whole response's `torrents`, not a filtered subset, so selecting one label (or a client
+section legitimately having nothing to show) can never make another label vanish from the
+dropdown. A category's attribution in the filter/chip is picked from the *first* torrent that
+category is seen on; two torrents sharing a category name are expected to share its attribution
+state (attribution belongs to the category's own three-state row, not to the individual torrent),
+so reconciling a disagreement was judged not worth the complexity for a case that shouldn't occur
+in practice.
+
+**"Debris" and "Unclaimed" become on-screen wording only — "Not claimed by any client" and
+"Ownership unknown."** Per this task's own instruction: "Debris" is a verdict, and this feature is
+strictly review-only (no delete button exists yet, stage 5 is still gated off). The code-level
+names (`debris`, `unclaimed`), every variable, every spec/DESIGN.md reference, and the response
+field names themselves are all untouched — this is a rename of two `<h2>` strings in
+`DiskReviewPage.tsx`, not a rename through the codebase, so a future search for `debris` or
+`unclaimed` in the backend still finds everything it should.
+
+**The old top-of-page "Clients that did not report this pass" banner is dropped, not kept
+alongside the new per-client sections.** The backend task's `DiskReviewClientOut` roster
+(`clients`) already carries `reachable`/`failure_reason` per instance, built from the exact same
+`ClientReportFailure` list `client_failures` restates (`core/disk_review.py.run_scan`'s own
+comment: "keep `client_failures` working" — kept for API compatibility, not because the frontend
+still needs a second copy of the same information). Since every client now gets its own section
+that shows its failure reason in place of a table when unreachable, the old flat banner would be
+pure duplication with no additional information. `client_failures` itself stays in
+`api/types.ts`/`DiskReviewScanResponse` unused by this page, exactly as `broken_seeds` is retired
+outright rather than kept unused — the difference is `client_failures` is still a legitimate,
+documented part of the wire contract another consumer could reasonably read, while `broken_seeds`
+was fully superseded by `torrents` rows carrying `missing_on_disk: true`.
+
+---
+
+## 2026-08-24 — exclusion is a delete-safety boundary, not a visibility boundary: the disk review scan retains excluded claims instead of dropping them
+
+`prompts/done/2026-08-24-disk-review-visibility-backend.md`. The disk review page was showing
+almost nothing on a real seedbox: content in an excluded category was deleted from consideration
+before any pile logic ran, and migration 032 makes every newly observed category default to
+excluded — so a real two-instance deployment reads as nearly empty. This is the same lesson
+findings #16 and #17 already taught twice (a manually excluded path must be dropped from *delete
+authorization*, not from the screen; an ambiguous-root unclaimed file must be shown, not silently
+counted), applied a third time to the one path that still got it wrong: an excluded-category
+claim.
+
+**The decision: retain the claim instead of dropping it, and let a structural per-entry order
+(claimed, then excluded, then ambiguous-unclaimed, then debris) do the work the old
+fold-into-hard-exclusion machinery used to do by data manipulation.** An excluded-category claim's
+files now land in the seeding estate, tagged `attribution="excluded"`. A manually excluded path
+with no claim currently covering it lands in a new `excluded_content` pile — visible, never
+selectable, never counted toward a reclaim total. **Nothing about delete containment moved**:
+`core/disk_review.py.is_authorized_delete_target(path, base_paths, excluded_paths)` keeps its
+exact signature and behaviour, still receiving the full resolved excluded-path set and still
+refusing everything under it, unconditionally. A test
+(`test_hard_invariant_excluded_content_stays_unauthorized_for_delete_after_becoming_visible`)
+asserts this directly for both new visibility routes.
+
+**Rejected alternative: keep the display filter, and add a separate "show excluded" toggle
+(defaulting off).** This was the obvious minimal patch — leave the existing suppression in place
+and let a person opt back into seeing what it hides. Rejected because a toggle defaulting off
+reproduces the exact bug being fixed: the whole failure mode here is that excluded content is
+invisible *by default*, and migration 032 already made "newly observed = excluded" the default
+specifically so a person doesn't have to notice and act before their own data is protected. Adding
+a second off-by-default flag on top would mean the fix ships permanently disabled for exactly the
+deployment shape (a real two-instance seedbox, categories arriving excluded automatically) that
+motivated it — someone would have to already know to look for a hidden toggle to see their own
+seedbox's true contents. The governing principle this task is named for — *exclusion is a
+delete-safety boundary, not a visibility boundary* — is precisely the argument against a toggle:
+visibility should not be a preference at all, only delete-eligibility should be gated.
+
+**A second, smaller correctness fix fell out of removing the pre-filter.** Once excluded disk
+entries stop being dropped from the walk before `by_inode` is built, `_entry_eligible` and
+`_ambiguous_unclaimed` (both called by `_link_group` against *every* on-disk sibling of an inode,
+not just the entry the outer loop is currently on) had to gain their own `_excluded` guard —
+otherwise a debris-eligible file's hardlink sibling sitting under an excluded path would read as
+"eligible" (nothing else checked exclusion) and ride the pair into `debris` by satisfying the
+"every link is a candidate" requirement. Caught while reasoning through the hard invariant, not by
+a failing test first; a regression test
+(`test_excluded_sibling_cannot_ride_a_hardlink_group_into_debris`) was added afterward specifically
+to pin it down.
+
+**A third, unresolved design question, explicitly not decided here and left for the follow-up
+`prompts/2026-08-24-disk-review-table-frontend.md` task:** whether the label filter that task adds
+is global across client sections or per-section. Noted here only so the two decisions aren't
+confused with each other — this entry is backend-only, a visibility change with no UI shape of its
+own.
+
+---
+
+## 2026-08-23 — docs currency for `0.4.0`: `DESIGN.md` gets §17, the two-instance topology becomes documented, and stage 5's gate grows a second condition
+
+`prompts/done/2026-08-23-docs-currency-for-0.4.0.md`. Documentation-only pass ahead of the
+`0.4.0` release prep. Four decisions worth recording, not just the prose.
+
+**1 — `DESIGN.md` §17 describes what exists, and says so explicitly.** The connector framework
+had shipped six stages' worth of work with `DESIGN.md` completely silent on it — the largest doc
+gap in the repo, and a real hazard, since `DESIGN.md` is the one document `CLAUDE.md` requires be
+read before writing code. The alternative considered and rejected was pointing §17 at the spec
+and leaving it at that (the shape §16 uses for the *arr integration). That works for §16 because
+`docs/arr-integration-spec.md` describes something fully built; it fails here because
+`docs/download-client-framework-spec.md` is a proposal document whose stage 5 does not exist, so
+a reader following the pointer would come back believing lftpweb has a delete pipeline. §17
+therefore carries its own "what is built and what is not" table and states the precedence rule
+outright: **where the spec describes an intention and §17 describes what runs, §17 wins.**
+`docs/README.md` now states the same rule for every spec in the directory.
+
+**2 — the two-lftpwebs-on-one-seedbox topology is documented in `README.md`.** Finding #16's
+second open question ("should this be a first-class documented deployment?") was answered in the
+affirmative *for the spec* by the round-5 task, which explicitly deferred the README write-up.
+Doing it now rather than later, on the reasoning that the safe default it produces (a newly
+observed category arrives excluded) is *surprising* if you don't know why it exists — a user who
+runs a single install and sees their new category default to "not used here" will read it as a
+bug unless the topology it protects against is written down somewhere they'll find it. Labelled
+honestly as newly supported and lightly tested, with the current risk stated precisely: since
+nothing deletes anything yet, the exposure is a wrong *report*, not a wrong deletion.
+
+**3 — stage 5's gate now has a second condition, and it is time-based on purpose.** The existing
+condition (findings #15/#16 resolved) is met. The added one: **`0.4.0` running in the user's real
+two-instance setup for several days.** The reasoning, which matters more than the rule: the
+dangerous case is *the other install's content losing its client claim* — a release the other
+lftpweb imports, which SAB then drops from history, or a torrent the other side removes. **That
+cannot be staged.** It depends on the other install's own import schedule and the client's own
+history retention; a fixture can assert the set arithmetic, but only elapsed time in the real
+deployment shows whether the exclusions actually cover what they need to cover as claims age out.
+Rejected: treating the existing unit tests as sufficient, on the grounds that fourteen tests
+already cover `reconcile()`'s exclusion behaviour. They cover the arithmetic, which was never the
+uncertain part.
+
+**4 — `prompts/startnewsession.md` is now split by a "everything below this line is history"
+divider, rather than pruned by deletion.** The brief had accreted to ~2,000 lines, with the
+current state buried above eight releases of superseded narrative and the still-current
+**Operating rules** and **Traps** sections stranded at the very bottom, below all of it. Those two
+sections were moved *above* the divider; the release-by-release history was left intact below it.
+Considered and rejected: deleting the older release notes outright. The reasoning in them is
+frequently the only record of why an existing behaviour is shaped the way it is, and this project
+has a standing preference for naming things rather than quietly closing them. What *was* deleted
+is the stage-0-era account of #18, which had become actively wrong (it stated base paths are
+user-configured with the client's answer as a prefill — a decision reversed in §8.2 the following
+day). Two entries in the Traps list that had become false were struck through with their
+correction rather than removed, matching the reversal-with-cause convention the framework spec
+uses.
+
+**Scope not attempted:** no code, no tests, no behaviour changed. `CLAUDE.md`'s own "Status:"
+summary line is still stale (it names `0.3.1` and nine build phases, and says nothing about #18)
+— left alone deliberately rather than edited by a subagent, and reported instead. The screenshots
+remain stale, unchanged from `v0.3.0`; README's second hero is still captioned "The Events page"
+while showing the removed History page, which is the one actively-wrong thing on the front page
+and needs a human with a browser.
+
+---
+
+## 2026-08-23 — the unclaimed pile: fail-closed means "no action without a gate," not "no display" (finding #17)
+
+`prompts/done/2026-08-23-unclaimed-pile.md`, spec §11.1d/§11.2/§11.4, `core/disk_review.py`,
+`DiskReviewPage.tsx`. Corrects the same day's own earlier work (finding #16 and its live-use
+follow-up): a base path whose exclusions could not be resolved to paths had its genuinely
+unclaimed files fail-closed by *suppression* — counted (`SuppressedDebrisItem`), never shown. The
+user's own words are why that's wrong: *"I think we should actually show these as 'unclaimed' so
+the user can see them and possibly act on them... things can show up in weird categories etc — we
+might want to clean up."* Content that exists and is never surfaced is indistinguishable from
+content that is not there (the same failure as finding #2), and this is precisely the material a
+disk review exists to find.
+
+**The correction: `SuppressedDebrisItem` (root, count, reason) became `UnclaimedItem` (the full
+`DebrisCandidate` shape plus `reason`) — a third pile, not a bigger count.** `reconcile()`'s own
+fail-closed *rule* is unchanged: a genuinely unclaimed file under an ambiguous root still never
+becomes a debris candidate. What changed is what happens to it instead — it is appended to
+`ReconciliationResult.unclaimed` rather than merely counted, grouped by directory in the frontend
+exactly like debris (a genuinely unclaimed item has no torrent to group under either), with a
+link-aware reclaim figure (`freed_bytes` reused verbatim, passing the pile's own full path set as
+"selected" since there is no partial-selection UI) and the explanation stated plainly: normal is
+empty, a populated pile usually means an interrupted operation or another lftpweb instance's
+content (finding #16).
+
+**A real bug surfaced while building this, and it is the sharpest part of the fix.** The original
+plan was: drop a claim whose category is excluded, then let the now-unclaimed file fall through to
+the existing ambiguous-root logic. That's wrong — it makes "known to belong to another instance"
+(excluded category) indistinguishable from "ownership genuinely unknown" (no claim at all), and
+the dropped-claim file would have landed in the *new, now-visible* unclaimed pile instead of
+nowhere. Caught by a test written specifically to assert the distinction
+(`test_excluded_category_claim_appears_in_no_pile_not_even_unclaimed`), which failed on the first
+implementation. Fixed by folding an excluded claim's own `content_path` into the same
+hard-exclusion set `excluded_paths` already uses, *before* the claim is dropped — a disk entry
+under it is removed from consideration entirely, at the same point and by the same mechanism
+finding #16's manually-excluded paths already use, so it never falls through to "unclaimed" by
+accident. This is the load-bearing invariant of the whole task: excluded is a hard, invisible
+exclusion; unclaimed is a visible, genuinely-unknown pile; the two must never blur.
+
+**The gate stage 5 must build — deferred deliberately, recorded rather than guessed at.** Stage 5
+(the delete pipeline) does not exist, so this task builds no confirmation flow: that would be
+speculative UI designed against an unwritten delete sequence. What it does instead is make the
+pile **inert by construction** (no checkbox is rendered for it anywhere in `DiskReviewPage.tsx` —
+not disabled, absent) and record the recommended shape for stage 5 in spec §11.4:
+
+- This project has a standing, recorded preference against confirmation dialogs — the pause and
+  bandwidth controls were deliberately built as a checkbox plus a debounced auto-commit plus a
+  result banner, never a modal, on the principle that fewer clicks beat more confirmation.
+- The user's own phrasing was "a confirmation dialog **or something**" — an acknowledgment that
+  *some* extra friction is warranted here, not a mandate for a modal specifically. The failure
+  mode (deleting another lftpweb instance's data) plausibly earns friction that an ordinary delete
+  wouldn't.
+- **Recommendation: a distinct, separately-reachable action, not a modal bolted onto the debris
+  flow.** Keep the unclaimed pile permanently unreachable from the ordinary select-and-remove
+  flow (already true), and give it its own explicit entry point that names what is unresolvable
+  and why before it can be used. This is accident-proof (it can't be reached by habit the way
+  clicking through a confirm dialog can) without being repetitive (it costs an extra step only on
+  the one action that is genuinely unusual, not on every ordinary debris removal).
+- Stage 5 should treat this as the starting design and implement it deliberately, not reopen the
+  question or default to a modal because it's the easiest thing to reach for.
+
+**Scope not attempted:** no live verification against the user's real two-instance deployment
+(named in spec §14's stage 4/5 rows as still outstanding, same as every other change to this
+feature today); no attempt to distinguish "debris from an interrupted operation" from "another
+instance's content" within the unclaimed pile itself — both explanations are stated together
+because `reconcile()` genuinely cannot tell them apart, which is the entire premise of the pile.
+
+---
+
+## 2026-08-23 — every observed category is recorded, defaulting to excluded (a reversal of round 5's own default) — plus two staleness fixes found in the same code
+
+`prompts/done/2026-08-23-auto-add-categories-default-excluded.md`, spec §8.3 round 6 (the section
+below, round 5, is what this reverses part of), findings #15/#16's own follow-up notes in
+`prompts/test-findings-2026-08-23.md`. Four defects reported from live use against the real
+seedbox the same day round 5 shipped:
+
+**1 — the poller never persisted a category, only a Test did.** `core.clientsync.
+persist_observed_categories` (migration 032) is now called from both routes (`_process_instance`
+and `test_client_instance`) — one function, so a category's "have I seen this before" question is
+answered in exactly one place regardless of which route asked it.
+
+**2 — REVERSAL: a newly recorded category now defaults to `excluded = 1`, not `queue_id = NULL,
+excluded = 0` (undecided).** Round 5 built the three-state model and correctly said the banner
+should warn only for undecided — but left *new* observations landing undecided, which is unsafe
+for the two-instances-one-seedbox shape the whole feature exists for: the other instance's
+categories would sit exposed (walkable, proposable as debris, inside the delete containment
+boundary) until someone happened to notice and exclude them by hand. Landing excluded by default
+is fail-closed, this project's house style for anything that leads to deletion, and matches the
+user's own words: *"By default a category should be not used here until the user overrides the
+setting."*
+
+**Kept, not removed: the "undecided" state.** Tempting to call it dead now that nothing produces
+it fresh, but `download_client_category.queue_id REFERENCES path_queue (id) ON DELETE SET NULL`
+(migration 027) means deleting a bound category's queue produces exactly this state as a live,
+ongoing side effect — and the banner correctly *should* still warn about that (a broken mapping
+is real information, not noise). Verified this wasn't a theoretical concern before deciding to
+keep the state: it's a genuine, reachable path today, just not one a fresh poll/Test observation
+takes anymore.
+
+**3 — the calm replacement for the (now largely silent) banner: "N new categories since you last
+looked" on the Clients row**, not a second warning banner (explicitly rejected — that's exactly
+what this task removes). `download_client.categories_acknowledged_at` +
+`download_client_category.first_seen_at` (migration 032), compared by the pure
+`newCategoryCount` (`lib/clientCategoryInference.ts`). Cleared by opening the instance for edit
+(`POST .../acknowledge-categories`) — no button, no confirmation, matching this project's
+established "fewer clicks, not confirmations" preference. Considered and rejected: sorting new
+categories to the top of the settings list with a visual mark — a plain count was judged calmer
+and needed no change to the category table's existing ordering.
+
+**4 — two staleness bugs found mid-session, in the code this task was already touching, both
+fixed the same way: cache the raw observation, re-derive the live verdict on every read, never
+bake a config-dependent answer into a once-per-poll-interval cache.** This is `core/arrsync.py.
+ArrSyncScheduler.preflight_rows`'s own 2026-08-21 "eviction latency" fix, applied twice more:
+
+- The unattributed-clients banner was filtering by exclusion at *poll* time
+  (`_update_preflight`), so excluding a category in Settings didn't clear the banner until the
+  next poll pass ran. `ClientSyncScheduler.unattributed_clients` is now `async`, and re-reads the
+  current exclusion set on every call against a raw, unfiltered per-category cache.
+- The disk-review scan's fail-closed rule for an unresolvable-category client (rTorrent) was
+  suppressing debris for that client's **entire declared base path** — which also hid its seeding
+  estate, live evidence: *"there are things in there in ar-tv that it doesn't show now."* Narrowed
+  to a per-file rule: `ClientClaim` now carries the claiming transfer's own `category`, so a
+  **claimed** file is resolved directly (bound survives, excluded is dropped) with no path
+  arithmetic and no per-client special case; only a genuinely **unclaimed** file under such a root
+  is still ambiguous (it might be the leftover of a since-vanished excluded-category claim) and
+  is fail-closed, reported as `SuppressedDebrisItem` ("N items suppressed"), never a whole-root
+  `SkippedBasePath` ("N base paths skipped"). The root is always walked now; only its unclaimed
+  remainder's debris eligibility is narrowed.
+
+Not verified against the user's real two-instance deployment or in a real browser — same
+limitation every round of this feature has named; `newCategoryCount`/the acknowledge endpoint's
+UI wiring is covered by unit/component tests only.
+
+---
+
+## 2026-08-23 — three-state categories, path exclusion as the enforceable primitive, and observed-attribution copy (round 5)
+
+`prompts/done/2026-08-23-category-tristate-and-exclusion.md`, resolving findings #15/#16 in
+`prompts/test-findings-2026-08-23.md` — the gate stage 5 (§14) was blocked on. The deployment
+shape: the user runs **two lftpweb instances against one shared seedbox** (one SABnzbd, one
+rTorrent, each instance with its own *arr pair and its own subset of the download locations), so
+each instance permanently sees the other's work. That is the steady state, not a
+misconfiguration, and every "unclaimed means safe to remove" assumption in §11 was written
+without it in mind.
+
+**Path exclusion is the enforceable primitive; category exclusion is the convenience that
+resolves into it.** Considered making the category flag itself the enforcement point (simpler,
+one fewer table), and rejected it per the task's own explicit instruction: a category is only
+ever a *proxy* for "where does this land on disk," and the proxy is provably broken for rTorrent
+(§1.1 — its `content_path` is the seeding directory, unrelated to any category folder). A new
+table, `download_client_excluded_path` (migration 031), holds the primitive directly; an excluded
+category is resolved into rows *shaped like* that table at scan time
+(`core/disk_review.resolve_category_exclusion_paths`), never persisted redundantly, so the two
+can never drift apart.
+
+**Fail closed, decided literally rather than loosely.** Where a client has no `content`-kind base
+path to resolve an excluded category onto (rTorrent, always, under the reference layout), the
+chosen behaviour is not "warn and scan anyway" or "exclude nothing" — it is **suppress debris for
+every one of that client's declared base paths**, via the existing `unavailable_roots` mechanism
+`reconcile()` already had for an unreachable contributor (§11.1a). Reusing that mechanism rather
+than inventing a second "don't propose here" concept kept the change small and gave the fail-
+closed case a real, already-tested "never scanned" property for free (the walk loop in `run_scan`
+now skips a root already in `unavailable_roots` before ever calling `scan_with_inodes` on it) —
+distinct from a manually-excluded *sub*-path, which is still walked over the wire and filtered
+inside `reconcile()`, since only a whole root is known before the walk runs. Named honestly rather
+than glossed over: the sub-path case is not literally "never scanned" at the SSH level, only
+"never considered" — pruning the remote `find` command itself to skip a sub-path was judged out of
+scope for this task (it would touch `core/remote.py`, load-bearing per this repo's own convention)
+and is a reasonable future refinement if the I/O cost of walking an excluded subtree ever matters.
+
+**Mutual exclusion (bound vs. excluded) enforced with a Pydantic `model_validator`, not a
+table-level `CHECK`.** SQLite's `ALTER TABLE ADD COLUMN` cannot add a cross-column constraint
+without a full table rebuild, and this codebase's precedent for a comparable invariant (base-path
+kind vs. source) is API-layer validation, not a DB constraint — followed here rather than
+reaching for a table rebuild to enforce something the request layer already guards.
+
+**A pure `is_authorized_delete_target(path, base_paths, excluded_paths)` was added to
+`core/disk_review.py` and unit-tested now, even though stage 5 (which would call it) is not built
+yet.** The alternative — leave the containment-plus-exclusion logic undesigned until stage 5
+starts — was rejected because the whole point of this task is to leave stage 5 with no open
+design question about how exclusion interacts with containment; the function exists and is
+proven correct in isolation, so stage 5's own build is "call this," not "figure this out."
+
+**The relevance copy (Part 3) reads two new poller-observed columns
+(`attribution_sample_size`/`attribution_matched_by_path`, migration 031), never `client_type`.**
+Considered computing this client-side from whatever Preflight rows happen to be in view, and
+rejected it: Preflight only ever shows *incoming* work (§9.2's own phase allowlist), so a quiet
+client with everything already settled would show zero rows and render a false "not yet
+observed," which is exactly the kind of case this copy exists to speak to. Persisting a running
+observation on the `download_client` row itself — mirroring `last_poll_*`/`detected_categories`'s
+own already-established pattern — means the copy reflects everything the poller has ever seen,
+not merely what's on screen right now. A quiet pass leaves the last real reading in place rather
+than overwriting it with a fabricated "0 of 0" (the same "success writes, a quiet pass doesn't
+regress a real value" rule `_persist_capabilities`/`_persist_detected_categories` already follow).
+
+**Scope not attempted:** category-derived excluded paths are computed at scan time from the
+client's *currently configured* base paths, so a base path added or changed after a category was
+marked excluded is picked up automatically on the next scan — this was a deliberate simplification
+over persisting a snapshot, not an oversight, and is worth restating if a future session is
+tempted to "fix" it by persisting the derived path instead. Also not attempted: SSH-side pruning
+of an excluded sub-path from the remote `find` walk itself (see the fail-closed paragraph above).
+
+---
+
+## 2026-08-23 — path attribution becomes primary; the category mapping is demoted to a fallback (round 4)
+
+`prompts/done/2026-08-23-path-attribution-and-category-escape-hatch.md`, resolving findings
+#2/#10/#11/#14 in `prompts/test-findings-2026-08-23.md` a fourth time. The core mistake, stated by
+the user twice: *"the category is ar-tv and the dir for that is ar-tv"* and *"this makes zero
+sense to me"* -- `core/clientsync.py._update_preflight` attributed a transfer to a queue only
+through the category mapping, dropping anything without one before ever looking at the path, even
+though a queue's own `remote_path` already answers the question for a connector whose reported
+`content_path` lands there.
+
+**Reused `core/settle.py._client_content_path_matches` rather than writing a second
+component-boundary matcher.** The handoff prompt was explicit about this, and it was the right
+call: the settle-gate skip and this attribution are the same underlying fact (does a reported path
+sit at or under a given root, at a `/` boundary, never a bare prefix) applied to two different
+roots (an *item's* remote path there, a *queue's* remote path here) -- one helper, imported across
+`core/`, not two copies that could drift apart on the exact same edge case
+(`/complete/ar-tv` vs. `/complete/ar-tv-extra`) independently.
+
+**Attribution order:** path match (no configuration) -> category mapping (only for a transfer with
+no `content_path` yet) -> silently omitted. Path wins on disagreement, logged rather than silently
+resolved, since a mismatch is a signal the user's mapping is stale, not noise.
+
+**Reversal of the 2026-08-23 "reword the hint, don't persist" decision (above, findings
+#13/#14).** That entry deliberately chose not to persist detected categories, judging it
+disproportionate backend work for what was diagnosed as a wording problem. Directly instructed to
+revisit on **the user's own evidence** this time (a live screenshot showing a saved instance's
+category rows reading as data loss on reload) -- wording alone does not fix "the rows are gone
+until I click Test again" for a user who has not yet clicked Test this session. Persisted as two
+additive columns on `download_client` (migration 030: `detected_categories_json`,
+`detected_categories_at`), written by `api/settings_clients.py._persist_detected_categories` on
+every successful Test (including one that detects `[]` -- a real, current fact, not "nothing
+happened"), read back into `DownloadClientOut.detected_categories`/`detected_categories_at`.
+Chosen over reusing the `capabilities_json`/`capabilities_probed_at` pair's own storage shape
+verbatim rather than overloading it: categories are a different kind of fact from the capability
+declaration, and giving them their own two columns (the same shape, deliberately mirrored rather
+than shared) keeps each pair's meaning unambiguous. `ClientsTab.tsx`'s `detectedCategories`
+read is now a three-way fallback -- this session's `testResults`, then the instance's own
+persisted value, then `null` ("never tested, ever") -- computed once per render and shared by
+every place in the form that needs it (the source hint, each row's staleness/removability),
+rather than three call sites independently re-deriving the same chain and risking drift.
+
+**The manual "Add category" escape hatch is restored, mirroring base paths' own `source:
+'detected' | 'manual'` exactly.** `rtorrent.list_categories` is declared `DERIVED` specifically
+because it can only report a label *currently in use* -- a category that will exist later (e.g.
+"ar-movies" before the first movie is grabbed) can never be detected, and the round-3 redesign
+removed the only way to enter one along with the free-text field it was rightly eliminating.
+`DownloadClientCategoryIn/Out` gained `source: 'client' | 'manual'` (migration 030, default
+`'client'` for every pre-existing row, since none of them were ever free-typed). **A blank or
+duplicate name is rejected visibly** (`addCategoryRow` in `ClientsTab.tsx`, backed by
+`min_length=1` on the Pydantic field as defense-in-depth) -- the exact defect class findings
+#11b/#11c already eliminated for detected/guessed rows must not reappear in a new shape at the
+one remaining place a blank category string could originate. A manual row is always removable
+(`canRemoveCategoryRow`), unlike a `'client'`-sourced row (removable only when stale) -- nothing
+auto-reproduces a manual row the way `computeCategoryRows` reproduces a still-reported one, so
+there is no "it'll just come back" concern to guard against. If the client later actually starts
+reporting a category a user added manually, `computeCategoryRows` flips its `source` to `'client'`
+the moment it appears in a fresh detection -- it is no longer speculative at that point, and
+"always removable" would otherwise quietly outlive the reason it existed.
+
+**Open question surfaced, deliberately not resolved by this task.** Corrected mid-task on live
+evidence: path attribution's win is narrower than first drafted. It removes the category-mapping
+requirement entirely for SABnzbd (history `storage` lands inside the queue's folder) but not for
+rTorrent, which reports its own *seeding* directory as `content_path` (spec §1.1) -- a different
+tree from the queue's `remote_path` under the common hardlink layout, so the mapping remains
+rTorrent's only route, unchanged from before this task. That means an **rTorrent torrent with no
+label and a non-matching path has no attribution route at all** -- neither by path nor by
+category -- and is silently omitted, identically to every earlier round. §8.3's own existing
+decision ("uncategorised items are never given a bindable pseudo-row") may need revisiting given
+this is now the one case with no path forward at all, but changing that behaviour was out of this
+task's scope and is left as a named gap (spec §8.3's own round-4 correction carries the same note).
+
+---
+
+## 2026-08-23 — category control legibility + the banner deep link (findings #13/#14)
+
+`prompts/done/2026-08-23-category-control-and-banner-link.md`. Two presentation-layer fixes on
+top of the category-binding redesign (#10/#11c) and the unattributed-clients banner (#2), both
+confirmed against real evidence rather than guessed from the reported text.
+
+**#14b's fix is scoped to this one control, not to `inputClasses`.** The crushed-chip bug
+(screenshot-confirmed: the row rendered as a one-character sliver, a full-width `<select>`, then
+`Remove`) was `inputClasses`'s own `w-full` winning against the category chip's `flex-1
+truncate` inside a `flex` row. `inputClasses` is shared by every other input on the page and they
+depend on `w-full` filling their own (non-flex-row) container, so the fix is a fixed-width
+wrapper (`<span className="w-48 shrink-0">`) around the `<select>` in `ClientsTab.tsx`, not a
+change to the shared constant or a Tailwind class-order gamble (two same-property utility
+classes on one element are resolved by generated CSS order, not source order, which is not
+something to rely on for a fix this size).
+
+**"Remove" is now conditional on staleness, computed presentationally, not by widening
+`CategoryRowDraft`.** A category the client still reports can only ever be left unbound (#14c) --
+`Remove` there would just make the row reappear on the next Test. Rather than adding a `stale`
+field to `CategoryRowDraft` (which would have broken several `toEqual` exact-object assertions in
+`clientCategoryInference.test.ts` for no real benefit), staleness is a new pure function,
+`isStaleCategoryRow(category, detectedCategories)`, computed at render time in `ClientsTab.tsx`
+from `testResults[editingId]?.detected_categories` -- exactly the same signal `computeCategoryRows`
+itself uses to decide the row set, just not persisted onto the row shape. `detectedCategories ===
+null` (never tested this session) reports every row as non-stale, since staleness genuinely can't
+be known from nothing.
+
+**Decision: reword the hint, don't persist detected categories.** The screenshot showed "Test the
+connection above to see this client's own categories" rendered while editing a saved instance
+whose rows were already on screen -- true categories from a prior save, not something the
+instruction implied hadn't happened yet. Persisting the last-detected set per instance (a new
+column/table, a migration, write-path changes in `core/clients/detection.py` and
+`api/settings_clients.py`) is real backend work disproportionate to what's actually broken here,
+which is a wording problem: the rows shown are already correct, they just needed to say so.
+`describeCategorySource` gained an optional third parameter, `hasSavedRows` (default `false`, so
+every existing two-argument call site is unchanged), and the `'none'`+`null` branch now reads
+"Showing the categories saved with this instance. Test the connection above to refresh them from
+the client directly" whenever the form already has rows to show.
+
+**#13's deep link required widening a tuple/model the finding's own prose assumed was already
+wide enough.** The handoff prompt states "the banner already carries the client's id and name" --
+untrue at the time: `ClientSyncScheduler.unattributed_clients` returned `list[tuple[str, int]]`
+(name, count only) and `PreflightUnattributedClientOut` had no `client_id` field. Threaded
+`client_id` through the whole chain instead of stopping at "carries a name": the scheduler method
+now returns `(instance_id, instance_name, count)`, the Pydantic model gained `client_id: int`, and
+`api/jobs.py`'s comprehension passes it through. The frontend banner is now a real `<Link
+to={clientEditHref(u.client_id)}>` (`lib/clientEditLink.ts`, `eventsLink.ts`'s own
+href-builder/parser shape) rather than prose naming a path.
+
+**The deep link opens edit mode, not just the tab.** `ClientsTab.tsx` reads `?edit=<id>` via
+`useSearchParams` (adding the first `react-router-dom` hook to this component, which meant every
+existing `ClientsTab.test.tsx` mount now needs a `MemoryRouter` wrapper -- `useSearchParams`
+throws outside a Router context) once instances have loaded, calls its own `startEdit`, then
+clears the param immediately (`setSearchParams({}, { replace: true })`) so a reload or the back
+button doesn't reopen it a second time. An id that matches nothing (a deleted instance, a
+hand-edited URL) degrades to just clearing the param, never a crash.
+
+**The second occurrence of the same wrong breadcrumb, found by the grep the finding itself asked
+for:** `TransferTab.tsx`'s settle-skip help text also named "Settings → Integrations → API
+Clients." Corrected to "Settings → Clients" in the same commit -- it isn't a link (this is plain
+help text, not a per-instance deep link), just the right tab name.
+
+**Generating nav copy from `nav.ts` was considered and deferred, not built.** After this fix,
+there is exactly one remaining hand-written breadcrumb string in the whole frontend (the corrected
+`TransferTab.tsx` line) -- the banner itself no longer names a path at all, it links. Building a
+generator (a lookup from tab path to label, threaded through every place that might want to name a
+settings tab in prose) to guard a single remaining string is more machinery than the problem left
+behind justifies; noted for reconsideration only if a third instance of this class of bug shows up.
+
+## 2026-08-23 — a short delay after a client reports completion, before queuing (finding #9)
+
+`prompts/done/2026-08-23-client-completion-delay.md`. Stage 2b's settle-gate skip
+(`prompts/done/2026-08-23-settle-gate-skip.md`) satisfied the settle gate the instant a client
+reported a terminal `COMPLETED` verdict. Per finding #9 (user, 2026-08-23: "wait 5-10 seconds
+after complete before queuing"), that was slightly too eager — a client can say "done" a moment
+before the last bytes flush, a final rename lands, or — rTorrent specifically (spec §1.1) —
+before the hardlink into the shared completed folder lftpweb actually scans exists at all.
+
+**Measured from the client's own `completed_at`, not from when lftpweb noticed the verdict.**
+The alternative — starting the hold the moment lftpweb's poller happens to observe the
+verdict — would stack the hold on top of the poll cadence's own latency instead of overlapping
+it: a release that genuinely finished five minutes before lftpweb's poller got around to it
+would still pay the full 10s hold for no reason. Anchoring on the client's own timestamp means a
+completion already older than the hold satisfies it with **no** added wait — the common case for
+anything a slower-polling queue only picks up well after the fact. Falls back to
+lftpweb's own first-observation time only when a connector reports no `completed_at` at all
+(spec §4.2's "absent is not a verdict," narrowed to one field) — tracked in-process, per item,
+in a new `AutoQueue._client_completion_first_seen` dict, the same wholesale-replaced-per-pass
+idiom `self.withheld`/`self._settle_preflight` already use, rather than anything persisted.
+
+**10 seconds, the conservative (safe) end of the user's own "5-10 seconds" range.** The two
+costs are not symmetric: waiting the extra few seconds costs exactly that; not waiting risks
+transferring a directory that is not finished being written — the identical directory-corruption
+failure mode the settle gate's own `REQUIRED_SETTLE_SCANS`/`SETTLE_MIN_AGE_S` exist to catch.
+
+**Shipped as a named module constant (`settle.CLIENT_COMPLETION_HOLD_S`), not a settings
+field — deliberately, per the handoff prompt's own instruction not to add one speculatively.**
+Argued both ways before deciding:
+- *For a setting:* every other settle-adjacent number in this codebase that a real seedbox shape
+  could plausibly want tuned (`SETTLE_MIN_AGE_S`, the *arr poll cadence, `PREFLIGHT_HOLD_S`) is
+  either already a setting or has an open issue asking for one; a fixed 10s could in principle be
+  wrong for an unusually slow filesystem flush.
+- *Against, and the reasoning that won:* this project's own established habit (`AutoQueueSettings`,
+  `WithholdSettings`, `SettleSettings.client_skip_enabled` itself) is to ship a constant first and
+  promote it to a setting only once a real use pushes back — never ahead of that. No one has
+  asked for this number to be different; it is a data point on an already-existing "cost of
+  waiting vs. cost of not waiting" spectrum (`SETTLE_MIN_AGE_S` costs ~60s; this costs ~10s and
+  only after `client_skip_enabled` is already opted into), not a knob with a plausible per-site
+  answer the way a poll interval or a retention window is. Adding a field for a number nobody has
+  contested would be exactly the "settings field added speculatively" the handoff prompt rules
+  out.
+
+**`AutoQueue.on_scan` gains an injectable `now` parameter** (`time.time()`-comparable, defaults
+to `time.time()`), the same override shape `core/settle.py.advance_settle`/`is_settled` and
+`core/clientsync.py.ClientSyncScheduler.run_once` already use — needed so
+`tests/test_settle_client_skip.py` can drive the hold across scan passes without a real sleep.
+Purely additive (keyword-only, defaulted); every existing call site is untouched.
+
+---
+
+## 2026-08-23 — merged-row provenance, a Preflight expand, disk review grouped by torrent/directory, and the vanishing Edit button (findings #3/#6/#7/#8)
+
+`prompts/done/2026-08-23-preflight-provenance-and-ui.md`. The last fix in this batch — clears every
+remaining finding except #9, a design decision left for the user.
+
+**Re-verified before touching anything: §9.2's status precedence already worked.** Finding #3's
+symptom (Preflight showing the *arr's status rather than the client's) was measured with **zero**
+client rows reaching the merge at all (finding #2 — no category mappings), so §9.2's precedence had
+nothing to prefer and looked broken by omission, not by a bug. `tests/test_preflight_client_merge.
+py::test_client_status_label_always_wins_when_present` predates this task and passed unmodified —
+confirmed by running it in isolation before any change in this session. Only the genuinely-missing
+half was built: provenance *display*.
+
+**`PreflightRow` gets its first widening in six tasks: `contributors`.** A new, minimal
+`PreflightContributor` dataclass (`core/preflight.py`) — the same six display fields `PreflightRow`
+already carries per-source, nothing else — and a `contributors: tuple[PreflightContributor, ...] =
+()` field, `()` for every row a source builds for itself, populated only by
+`api/jobs.py._merge_client_field_into_arr` with both pre-merge views (*arr, then client) when a row
+folds together. Deliberately *not* a nested second `PreflightRow` — provenance, not a grab-bag, the
+same restraint the dataclass's own docstring has held everywhere else. §9.2 itself now has a note
+naming the provenance-display gap explicitly, since the section specified precedence but was silent
+on what a merged row should *show*.
+
+**The frontend renders badges/detail generically off `contributors`, never off `source === 'arr'`
+specifically.** `lib/preflight.ts.preflightBadges`/`preflightDetailEntries`: two entries → two
+badges (and two expand-detail lines); zero entries → one badge from the row's own top-level fields,
+*unless* the row is a settle row (no brand to show, unchanged). This incidentally fixes a smaller,
+related gap noticed while in this code: a **standalone client row previously showed no badge at
+all** (`SourceChip` was gated on `row.source === 'arr'` outright) — now it gets one, the same as a
+standalone *arr row always has.
+
+**The Preflight expand (finding #6) adds information, never a control.** A row's own local
+`expanded` boolean (no new prop, no handler reaching a parent) toggles `PreflightRowDetail`, which
+renders `preflightDetailEntries` — already-present response data, never a fetch. Keeps §4.6's
+"framed as a cache" rule: collapsing it back loses nothing a re-fetch wouldn't restore.
+
+**Disk review (finding #7): `reconcile()` is untouched — the rollup is `lib/diskReview.ts`'s
+own display-layer grouping, not a second reconciliation.** `groupSeedingEstateByTorrent` keys on
+`claimed_by_client_id` + `claimed_transfer_id`, which needed `SeedingEstateEntry` widened
+(`core/disk_review.py`) with the claim's own `claimed_transfer_id`/`claimed_transfer_name`/
+`claimed_content_path` — lifted straight off the `ClientClaim` `reconcile()` already resolves per
+file, not a new lookup. `groupDebrisByDirectory` groups by parent directory instead, since debris by
+definition has no torrent — **deliberately not one shared grouping function for both piles**, per
+this task's own instruction that the two piles group differently and that isn't a detail to smooth
+over. **A group's own reclaim total is computed by calling the existing `freedBytes(group.entries,
+selected)` with the *global* selection set, never a per-group `size` sum** — since every candidate
+still carries its own `link_paths` regardless of which group it's displayed under, this stays
+link-aware for free; a hardlinked pair split across two directory groups still correctly reports
+zero bytes when only one side is selected (asserted directly,
+`diskReview.test.ts`: *"a group's own reclaim total stays link-aware"*).
+
+**Finding #8 was real, but not a React state bug — it was `overflow-hidden` silently clipping
+content, not any conditional hiding it.** Exhaustive review of `ClientsTab.tsx`'s row JSX (and its
+full git history) found the Edit/Delete `<td>` unconditional on every commit since the table was
+written — there is no version where it was ever gated on a test result. The actual mechanism: a
+passing Test populates `detected_base_paths` (rendered `open` by default) and the capability
+readout, both inside the Test column, which can grow far wider than any sibling column once a real
+client reports several base paths/categories (`IntegrationsTab.tsx`'s own Test column never
+carries this much, so it never surfaced there). `overflow-hidden` on the table wrapper — used
+everywhere else in this codebase purely to clip the border-radius corners, since no other table's
+content legitimately overflows — then clips whatever pushes the table wider than its container,
+the rightmost column first. Reload clears `testResults` (in-memory only), the row narrows, and the
+button is "back" — exactly the reported symptom. Fixed by changing that one wrapper's class from
+`overflow-hidden` to `overflow-x-auto`: content scrolls instead of disappearing. **This class of
+bug is invisible to jsdom**, which performs no real layout — explaining why several prior sessions'
+component tests never caught it despite exercising the same Test-success path. The regression test
+added asserts the wrapper's class directly (`overflow-x-auto`, not `overflow-hidden`) since that is
+the only thing a layout-less test harness can actually pin down. Separately checked and found
+**not** to be a bug: a Test click while that same instance's edit form is open does not discard
+the draft — `recomputeCategoryDraft` already merges a fresh detection against `prev.categories`
+rather than replacing it, preserving a user's own queue-binding choice (asserted directly, a new
+`ClientsTab.test.tsx` case).
+
+---
+
+## 2026-08-23 — `~` base paths offered and expanded at the detection layer; a working client made visible (findings #1/#2)
+
+`prompts/done/2026-08-23-tilde-and-visibility.md`. Two parts, shipped together because both are
+about lftpweb failing to say what it knows.
+
+**Part 1 — a `~` client-reported path (rTorrent's `directory.default`) verified `not_found` for a
+directory that genuinely existed.** `core.browse.remote_directory_error`'s literal `stat` never
+expands `~` (no SFTP server does), so it correctly reported "missing" for a path it never actually
+looked at. Fixed at the detection layer, not by touching `remote_directory_error` or `resolve_
+remote_dir` — those two differ *on purpose* (one falls back gracefully for a half-typed browse
+field, the other exists specifically to give a real, blocking answer at save time), and making them
+identical to serve one caller would have blurred that distinction rather than fixing the actual
+bug. `core.clients.detection._resolve_tilde_candidate` expands a `~`/relative `client_path` via
+`sftp.realpath` (the same primitive `resolve_remote_dir` already uses) and re-verifies the result
+over SSH before ever offering it as `DetectedBasePath.resolved_candidate` — a wrong guess is worse
+than no guess, so a candidate that doesn't itself check out is dropped rather than offered. The
+settings UI pre-fills the `not_found` box's input with the candidate and states it plainly
+("Reports `~/downloads/rtorrent`... it looks like your SSH home makes this
+`/home/crzykidd/downloads/rtorrent`"); an explicit Add is still required — the user's own words,
+"give an option in the box," not applied automatically.
+
+**A second leak was found while in this code, not in the original finding: `unverified`'s own
+"Accept anyway."** A `~`/relative `client_path` can only ever land in `not_found` or `unverified`
+(never `verified` — the literal stat can't succeed for one), and `unverified`'s direct-accept
+button was handing `row.client_path` straight through as the saved `path` with no absoluteness
+check at all — a real path for a raw `~` string to reach the containment-check column the whole
+task exists to protect (`~/downloads/rtorrent` matching nothing against
+`/home/crzykidd/downloads/rtorrent` in the §10.2 delete boundary). Fixed the same way: a
+non-absolute `client_path` in the `unverified` state now falls back to the same ask-for-the-
+SSH-visible-equivalent box, pre-filled with a resolved candidate when `_resolve_tilde_candidate`
+found one (it tries this branch too, on the ambiguous-stat-failure path).
+
+**Part 2 — two enabled, authenticating clients (SAB 5.1.1, rTorrent 0.9.8) produced zero Preflight
+rows and zero events, because neither had a category → queue mapping yet.** Silent omission is the
+right rule for the *arr source (noise) and the wrong rule here (a fully-working, explicitly-enabled
+client indistinguishable from a broken one). Three additions, deliberately **not** a per-poll
+event — spec §9.3 has the full reasoning:
+
+- `ClientSyncScheduler.unattributed_clients` — a mount-gate-shaped banner, one line per enabled
+  instance whose most recent pass saw unattributable items, never for a quiet client (`count`
+  is never `0` in the list).
+- Migration 029 (`last_poll_at`/`last_poll_ok`/`last_poll_message`/`last_success_at` on
+  `download_client`) — written every actual poll attempt, a status column rather than a log entry,
+  so the "not per failed pass" event rule doesn't apply to it. `last_poll_message` reuses
+  `_FAILURE_VERB`'s own wording, so "credential rejected" never renders as "unreachable."
+- One `client_poll_first_success` audit event, the first time an instance's poll succeeds in a
+  given process's lifetime — a transition worth one line, never repeated on subsequent successful
+  passes (asserted directly across five consecutive successful polls,
+  `tests/test_clientsync.py::test_first_success_event_fires_once_never_per_poll`).
+
+**Decided, not assumed: the in-memory first-success guard (`self._ever_succeeded`) resets on
+restart rather than persisting.** A restart re-announcing "this instance is alive" once more is a
+fact worth a line in the log, not noise — a persisted guard would have needed an extra DB round
+trip per successful pass for no benefit proportionate to the cost.
+
+Also fixed while in this code: finding #5's "we went into settling and SAB said nothing" is
+indistinguishable from the settle-gate skip (off by default) simply being off. `lib/format.ts.
+settleWaitLabel` — the one sentence the Files tree, the lifecycle icon tooltip, and the Preflight
+chip tooltip all already share — now appends "(download-client verdict skip is off)" whenever
+`client_skip_enabled` is `false`, rather than leaving it to infer.
+
+Guarded by `tests/test_clients_detection.py` (six new `resolved_candidate` cases, covering a
+tilde path that resolves and exists, one whose expansion also doesn't exist, an already-absolute
+miss offering no candidate, `realpath` itself refusing, and both the `not_found` and `unverified`
+branches), `tests/test_clientsync.py` (`unattributed_clients`, poll-status persistence for both
+outcomes, the never-polled default, and the one-event-not-per-poll assertion across five passes),
+`tests/test_preflight_api.py` (the banner's own endpoint wiring), `tests/test_settings_clients_
+api.py` (a fresh instance reports never-polled), plus `clientBasePathDetection.test.ts`
+(`isAbsoluteClientPath`), `format.test.ts` (the settle-skip note, both states, and that the short
+chip form never carries it), and five new `ClientsTab.test.tsx` cases (the tilde pre-fill, the
+`unverified` non-absolute guard, its absolute-path regression check, and the three poll-status
+render states).
+
+---
+
+## 2026-08-23 — Category → queue binding redesign: `list_categories`, no free-text field, two explicit decisions (findings #10/#11)
+
+`prompts/done/2026-08-23-category-binding-redesign.md`. The category-mapping control's free-text
+`<input>` proposed nothing for a real setup (path arithmetic is a proxy that only ever holds for
+SABnzbd's `<base>/<category>` layout, and can never work for rTorrent's unrelated `d.custom1`
+labels) and silently discarded whatever the user typed: the field carried `placeholder="ar-tv"`
+— greyed text that read as a filled-in value but wasn't one — and the save filtered any row whose
+`category` was blank. The user's own diagnosis and fix (2026-08-23): stop asking the user to type
+anything at all. Show every category the client actually reports, one row each, bound to a queue
+dropdown defaulting to unbound. This required adding `Operation.LIST_CATEGORIES` to the closed
+operation vocabulary (spec §2.1, §5's baseline tables) — a vocabulary change, treated with the
+same care as any other — and implementing it on both connectors (SABnzbd: doc-derived,
+`mode=get_config&section=categories`; rTorrent: the distinct in-use `d.custom1` values off the
+existing listing multicall, declared `Support.DERIVED` since it can only ever report labels
+*currently in use*, never a closed list — both UNVERIFIED against a live instance, spec §13.4/
+§13.6). The frontend control was rebuilt: no free-text input anywhere, a suggested binding is a
+pre-selected dropdown value (never placeholder text), and the old "Infer mappings…" button is
+gone — path-arithmetic proposal is retained only as an automatic, clearly-labelled fallback for a
+client that reports no categories at all.
+
+Two decisions the task's own prompt required making explicitly rather than by default:
+
+- **Uncategorised items get no bindable pseudo-row.** rTorrent torrents frequently carry no
+  `d.custom1` label. Rejected an explicit "(no category)" row that could bind to a queue: it
+  would conflate "genuinely unlabelled" with "the user chose not to map this," and would funnel
+  every unlabelled torrent from every client instance into one queue by construction — a much
+  larger blast radius than the mapping problem this feature exists to solve. Chosen instead: an
+  uncategorised item is simply never attributable, the same silent-omission rule spec §8.3's own
+  mapping already applies to any unmatched category. More honest than useful, per the prompt's
+  own framing, and consistent with how the rest of the framework already treats "nothing to
+  attribute this to."
+- **A category that appears later is surfaced by re-testing, not a background poll.** Clicking
+  Test while an instance is open in the edit form now recomputes its category rows against the
+  freshly detected list immediately (`ClientsTab.tsx`'s `handleTest`), so a newly-added SAB
+  category or rTorrent label shows up without the user having to notice on their own. Rejected
+  auto-probing every configured client on every Settings page load: no other part of this feature
+  auto-probes (`detected_base_paths` also only ever populates on an explicit Test click), and
+  doing so here alone would mean the category control is the one part of the page issuing
+  background network calls to real seedbox clients on every page open — expensive and
+  inconsistent with the established pattern for zero clear benefit over "the next time you touch
+  this instance's settings, it's current."
+
+Guarded by `tests/test_clients_detection.py::test_report_categories_*`, `tests/
+test_clients_sabnzbd.py::test_list_categories_*`, `tests/test_clients_rtorrent.py::
+test_list_categories_*` (including the chosen uncategorised behaviour, asserted directly),
+`tests/test_settings_clients_api.py::test_unbound_category_survives_a_save_and_a_re_edit` (the
+#11b regression test — the round trip, not just the request) and `tests/test_settings_clients_
+api.py::test_test_connection_reports_the_clients_own_categories`, plus `frontend/src/lib/
+clientCategoryInference.test.ts` and two new `ClientsTab.test.tsx` cases for "no free-text input
+renders" and "a suggested binding is pre-selected and labelled by mechanism."
+
+---
+
+## 2026-08-23 — Preflight's client phase filter: allowlist, not denylist (findings #12/#4)
+
+`prompts/done/2026-08-23-preflight-phase-allowlist.md`. `core/clientsync.py`'s Preflight
+projection excluded `COMPLETED`/`FAILED` by denylist, on the stated (and false, for rTorrent)
+assumption that every connector's own `active_only=True` already excludes every terminal
+transfer. `SEEDING` slipped through and flooded Preflight with the entire seeding estate (#12);
+`PAUSED` fell out the other side and never appeared at all, even though a paused, incomplete
+transfer is exactly Preflight's own "work that is coming if someone intervenes" (#4) — the same
+filter wrong in both directions at once.
+
+Replaced with a named module-level allowlist, `_PREFLIGHT_PHASES` (`QUEUED`, `DOWNLOADING`,
+`PAUSED`, `VERIFYING`, `EXTRACTING`), so a phase nobody has decided about is excluded by default
+rather than admitted by default. `PAUSED` was included per the handoff prompt's own reasoning —
+the single most useful row Preflight can show, since nothing else in lftpweb surfaces a stuck
+transfer. `UNKNOWN` was excluded per spec §4.2 ("unknown never blocks anything," extended here to
+"and must not populate anything either" — a row asserting nothing helps nobody). `COMPLETED` was
+left out of scope deliberately: it is retirement-on-handover's business, not this filter's, and
+the handoff prompt explicitly forbade touching handover behaviour in this task.
+
+The guard against this recurring: `tests/test_clientsync.py::
+test_preflight_phase_allowlist_covers_every_transfer_phase` asserts the allowlist plus its four
+named exclusions cover the entire nine-value `TransferPhase` enum with no leftover — a new
+`TransferPhase` member added later and decided for neither list fails this test immediately,
+rather than silently landing on whichever side a denylist-shaped filter would have defaulted it
+to. The live rTorrent scenario the two findings were actually observed against is covered
+end-to-end through `tests/fake_rtorrent.py` (`test_rtorrent_active_only_true_admits_only_
+incoming_rows`), since `RtorrentClient.list_transfers(active_only=True)` only ever excludes
+`COMPLETED` — a seeding torrent passes that filter as readily as a downloading one, so the fix
+has to live at the Preflight projection itself, not at the connector's `active_only` call.
+
+## 2026-08-23 — the disk review scan: pure reconciliation, inode-aware, review-only (#18 stage 4)
+
+`prompts/done/2026-08-23-disk-review-scan.md`. `core/disk_review.py` -- `reconcile()`/
+`freed_bytes()` are pure set math over three inputs (spec §11.1's Set A/B/C), tested
+exhaustively without SSH or a database; `run_scan()` is the thin I/O shell that gathers those
+three inputs and calls `reconcile()`. `POST /api/disk-review/scan` (manual trigger, spec §11.3)
+and a Transfers → Disk review tab. Deletes nothing -- stage 5 is out of scope.
+
+**The BusyBox/fallback scan path can supply inodes, so it does -- no unavailable-declaration
+was needed for that reason.** The handoff prompt asked this to be checked, on the assumption
+GNU `find -printf`'s `%i`/`%n` might have no BusyBox/stdlib equivalent. It does:
+`os.lstat().st_ino`/`st_nlink` are plain stdlib, so `remote_agent/scan_fs.py` grew an
+`--inodes` flag that emits the same five-field wire format the extended primary `find -printf
+'%y\t%i\t%n\t%s\t%T@\t%p\n'` command does (`core/remote.py.RemoteConnectionPool.
+scan_with_inodes`, parsed by the new `parse_inode_find_records`/`inode_records_to_entries`,
+kept fully separate from the ordinary `scan()`'s three-field wire format rather than
+generalizing one parser to serve both). The "declare unavailable rather than silently degrade"
+path the spec asked for still exists (`scan_with_inodes` raises `RemoteScanError` rather than
+returning path-only data on a genuine failure -- SFTP upload failure, no remote `python3`), but
+in practice both paths supply real inode data, so it is now a defensive backstop rather than the
+expected outcome for most seedboxes.
+
+**Set A's inode-claim resolution needed a second index, not implied by the union computation.**
+The first draft only tracked *whether* a path/inode was claimed (a `set`), which is enough to
+decide claimed vs. debris but not enough to say *which* claim to display in the seeding-estate
+pile for an entry claimed *only* via a sibling hardlink's inode (never named by any claim's own
+path directly) -- exactly rTorrent's completed-folder copy, the whole point of §11.1b. Fixed by
+tracking `path_claimed_by`/`inode_claimed_by` dicts alongside the claimed sets, so `_claim_for`
+can attribute an inode-only claim correctly instead of silently dropping that entry from both
+piles.
+
+**Mount-sentinel integration is exact-match, not prefix-containment, and is named as a
+simplification rather than solved fully.** `core/mount_sentinel.py` operates on a queue's local
+path; the disk review scan's roots are the client's own (remote) base paths. `run_scan`'s
+`_mount_gated_roots` only gates a configured root that is *exactly* equal to some queue's
+`remote_path` -- a base path that is a parent or child of a queue's remote path (rather than
+identical to it) isn't currently covered by this guard. Named in the task's own final report,
+not hidden.
+
+**Set C reuses `core/pipeline_flight.item_pipeline_busy_subquery` plus a plain
+`job.state IN ('queued', 'running')` read**, the identical two pieces `in_flight_expr` itself
+ORs together -- deliberately not `in_flight_expr`'s own per-row SQL expression, since this
+module wants an item-id *set* to filter against, not a boolean column on a job-oriented query.
+Tested against a real (in-memory) migrated database, not mocked, so this claim is checked
+against the predicate's actual SQL rather than a restatement of it.
+
+---
+
+## 2026-08-23 — cadence split fixed to cheap-vs-expensive, and withhold on explicit failure (#18 stage 3)
+
+`prompts/done/2026-08-23-withhold-and-cadence.md`. Two related fixes.
+
+**Part 1 — the poll cadence split was drawn along the wrong axis.** Stage 2a split the poller's
+two cadences on `active_only` (fast: `list_transfers(active_only=True)`; slow: full estate).
+Stage 2b then found this **structurally cannot carry a terminal verdict** -- a finished SABnzbd
+item leaves the queue and appears only in history, and `active_only=True` excludes every terminal
+transfer by both connectors' own contract, so a "completed"/"failed" fact was always stranded
+behind `SLOW_INTERVAL_S` (5 minutes) regardless of how often the fast tick ran. The fix: split on
+*cheap-vs-expensive* instead, read as a **per-connector capability**, never a `client_type`
+branch -- `Operation.LIST_HISTORY`'s own existing NATIVE/DERIVED declaration already says which
+side a connector falls on (`USENET_BASELINE`: NATIVE, a real independent trivial call;
+`TORRENT_BASELINE`: DERIVED, "a torrent never leaves the list" -- `list_history()` re-fetches the
+identical expensive full listing `list_transfers(active_only=False)` already pays for, so calling
+it every fast tick would double the exact cost spec §9.1 exists to avoid). A non-slow tick now
+calls `list_transfers(active_only=True)` always, plus `list_history()` too when
+`capabilities.supports(Operation.LIST_HISTORY)` -- for SABnzbd, that means every tick, not just
+the slow one; for rTorrent, unchanged from stage 2a. The terminal results of that extra call are
+merged into `_full_estate` (not wholesale-replaced -- only the slow pass does that), so
+`completed_transfers()`/`failed_transfers()` see a fresh verdict within one `FAST_INTERVAL_S`
+tick. `docs/download-client-framework-spec.md` §9.1 is annotated with this as a further
+correction, alongside stage 2b's own note, rather than rewritten -- the same "leave the
+discrepancy on record" style §11.1c and §9.1's own prior correction already use.
+
+**Rejected alternative: a boolean flag on the connector class (`cheap_terminal_source = True`).**
+Would have worked, but would have been a second, connector-authored fact sitting right next to a
+capability declaration that already says the identical thing -- exactly the kind of duplicated
+truth that drifts. Reusing `Operation.LIST_HISTORY`'s existing NATIVE/DERIVED value costs nothing
+new to author per connector and can never disagree with itself.
+
+**Part 2 — withhold on an explicit terminal FAILED verdict** (`docs/transfers-redesign-spec.md`
+§4.3): a third gate in `core/autoqueue.py.on_scan`, of the same kind as the mount gate and the
+settle gate, checked *before* and *independent of* the settle gate's own fingerprint logic --
+the whole reason it needs to exist is that a died-partway download or a failed unpack leaves
+bytes that have permanently stopped growing, which the settle gate's own fingerprint reads as
+"settled," not "dead." `settle.find_client_failure` mirrors `find_client_completion` exactly
+(the identical `_client_content_path_matches` component-boundary rule), over a new
+`ClientSyncScheduler.failed_transfers()` that mirrors `completed_transfers()`.
+
+**Ships off** (`autoqueue.WithholdSettings.enabled`, default `False`) -- per the handoff prompt's
+own instruction, and for the same underlying reason stage 2b's `client_skip_enabled` shipped off:
+this gate keys off the identical unverified vocabulary (SABnzbd history `status="Failed"` ->
+`TransferPhase.FAILED`, spec §13.4 guess #2). The asymmetry argument, recorded here because the
+handoff prompt asked for it explicitly: withholding wrongly makes a genuinely good release
+**silently never arrive** (worse than today, and quiet about it); not withholding wrongly
+reproduces exactly today's behavior (the settle gate transfers the half-written directory, same
+as every install already tolerates). One wrong default is a regression; the other is the status
+quo. `False` is therefore the safer default, not merely the cautious-by-convention one -- see
+`core/autoqueue.py.WithholdSettings`'s own docstring for the full argument.
+
+**Self-lift is ordering, not state.** No "was this withheld last pass" persistence decides
+whether a withhold continues -- every `on_scan` pass re-derives the verdict fresh from the
+client's own current candidates, checking `find_client_completion` *first* and only consulting
+`find_client_failure` when that returns `None`. A later genuine `COMPLETED` verdict for the same
+release therefore always wins over a stale `FAILED` entry a client's own history may still be
+holding from the dead earlier attempt, with no separate code path needed to "clear" anything.
+`AutoQueue.withheld` (public, mirroring `self.gated`) exists only for a future API/UI surface to
+read -- no endpoint or frontend change shipped in this stage; named as an open gap rather than
+silently deferred.
+
+**Rejected alternative: reusing `auto_queue_suppressed`.** The handoff prompt ruled this out
+explicitly, by name, citing the v0.2.6 `REMOTE_GONE` incident (`ELIGIBLE_STATES`'s own long
+comment in `core/autoqueue.py`) as the shape of bug conflating two different "don't queue this"
+reasons produces. A withhold is a per-pass, self-lifting *skip*; `auto_queue_suppressed` is a
+permanent, only-explicitly-cleared *stop*. Reusing the flag would have meant a lifted withhold
+needing its own unsuppression code path -- exactly the kind of extra state this design avoids by
+re-deriving the verdict fresh every pass instead.
+
+---
+
+## 2026-08-23 — the settle-gate skip (#18 stage 2b): site-wide toggle, `_full_estate` not the fast cadence, one-directional path containment
+
+`prompts/done/2026-08-23-settle-gate-skip.md`. A positive, terminal client verdict
+(`TransferPhase.COMPLETED`, an exact or component-boundary `content_path` match) can now satisfy
+the settle gate immediately instead of waiting out `matched_scans`/`SETTLE_MIN_AGE_S`. Ships off
+(`settle.SettleSettings.client_skip_enabled`, default `False`) -- this is the first task in the
+whole #18 feature that changes *when* a transfer starts, and it depends directly on spec §13.4
+guess #2 (SABnzbd history `Completed` -> `COMPLETED`), doc-derived, ranked High, never seen
+against a live instance.
+
+**The setting is site-wide, a second field on the existing `SettleSettings` dataclass, not a
+new per-queue column.** The handoff prompt raised the tension directly: `docs/transfers-
+redesign-spec.md` §4.5 makes a client *instance* site-level, while the settle gate's own
+*mechanics* (fingerprints, `matched_scans`) are inherently per-`(queue_id, rel_path)`. But the
+gate's own **on/off toggle** (`SettleSettings.enabled`) is already site-wide despite that --
+per-item scope and per-install configurability are different axes, and this flag governs
+configurability of a *sub-behaviour* of that same toggle (whether an unverified client
+vocabulary is trusted at all), not a per-queue transfer characteristic. A per-queue toggle would
+also be strictly harder to reason about for no real benefit: a client instance already scopes
+itself to specific queues via category -> queue mapping (spec §8.3), so "should I trust this
+client's verdict" doesn't vary by queue the way, say, download-prefix settings genuinely do.
+Implemented as a second field on `SettleSettings` (same `setting` table row, same JSON blob,
+no migration) rather than a new settings key, matching "follow the existing pattern" from the
+handoff prompt.
+
+**Fixed a latent bug while adding the second field: `PUT /api/settings/settle` was a full
+replace, not a merge.** With only one field this was invisible; adding `client_skip_enabled`
+would have meant every request from the frontend's *first* checkbox (`{enabled}` alone, via
+pydantic defaults) silently reset the second field back to `False` on every save. Corrected by
+adopting `put_postprocess_settings`'s own `body.model_fields_set` merge pattern, the same fix
+`api/settings_postprocess.py` already established for exactly this shape.
+
+**The cache actually consulted is `ClientSyncScheduler._full_estate` (the slow/`active_only=False`
+cadence), not the fast cadence spec §9.1's own table names as the settle-gate skip's consumer.**
+Both connectors built so far structurally cannot report `COMPLETED` from `active_only=True`
+(SABnzbd's queue vocabulary has no terminal states at all; rTorrent's fast call explicitly filters
+`COMPLETED` out) -- so the only place a terminal verdict this task cares about ever appears is the
+slow cadence's full-estate result, already cached by stage 2a for a different future consumer
+(#21's seeding overview) and simply reused here rather than adding a second polling path (the
+handoff prompt's own explicit instruction). Practical effect: a client-verdict skip is bound by
+`SLOW_INTERVAL_S` (5 minutes) freshness, not the ~10s spec §9.1 implies. Judged acceptable without
+raising it as a blocker first, because this task only ever *shortens* an already->=60s wait --
+worst case, the skip simply doesn't fire for up to 5 minutes and the plain settle gate runs
+exactly as it does today, which is the required fallback anyway. Flagged in-place in the spec
+(§9.1) and in the session report rather than silently building around it.
+
+**Path matching is one-directional: the item's own remote path is the anchor, and a client's
+`content_path` may equal it or be a component-boundary child of it -- never the reverse.** The
+handoff prompt's own anti-example (`/complete/ar-tv/Show.S01` must not match
+`/complete/ar-tv/Show.S01.EXTRA`) only constrains the same-direction case; a bidirectional
+containment check (also matching when `content_path` is an *ancestor* of the item path) was
+considered and rejected, since a client reporting a shared parent/category folder as its own
+`content_path` would then falsely satisfy the gate for every sibling item under it -- a strictly
+worse failure mode than the one this task exists to close. Mirrors `core/arrsync.py.
+_visible_path_contains`'s existing shape exactly (trailing slashes stripped, `==` or
+`.startswith(root + "/")`).
+
+**`QueueAutoConfig` gained `remote_path: str = ""`, threaded from `core/engine.py`'s two
+`QueueAutoConfig(...)` call sites.** Needed to build the item's absolute remote path
+(`remote_path.rstrip("/") + "/" + rel_path`, the identical join `core/postprocess.py`/
+`core/arrsync.py` already use) for the path-match. Defaults to `""`, which
+`settle._client_content_path_matches` treats as "never matches" rather than a bare-prefix bug --
+every pre-existing caller/test that doesn't set it keeps today's behaviour by construction.
+
+**`AutoQueue.client_sync` is plain-attribute wiring, not a constructor argument** -- `main.py`
+constructs `AutoQueue` before `ClientSyncScheduler` exists (the same ordering that already forces
+`Engine.postprocess`/`Engine.delete_in_flight` to be wired the same way). `None` until wired,
+treated identically to `client_skip_enabled` being off.
+
+---
+
+## 2026-08-23 — the client poller: event-per-transition, single-call cadences, and the `PreflightRow.download_id` widening
+
+`prompts/done/2026-08-23-client-poller.md` (#18 stage 2a, `core/clientsync.py`,
+docs/download-client-framework-spec.md §9). The poller, its in-memory cache, and the third
+Preflight source. No transfer behaviour changed — the settle-gate skip is stage 2b.
+
+**`ClientAuthenticationFailed` gets the identical backoff ladder as every other failure, only a
+different audit `kind`.** The credential lives in the database and can be fixed by the user at
+any time, so there is no reason to give up retrying — only the message needs to say "wrong key,"
+not "host down." `_handle_failure` reports an event once per failure *streak*, and again if the
+streak's own failure kind changes mid-outage (an unreachable client that starts answering with a
+bad-key 403 is a materially different fact), rather than once per backed-off retry attempt the
+way `core/arrsync.py._handle_failure` itself still does — a deliberately stricter reading of
+"one event per failure transition, not per failed pass" than the file this module mirrors, since
+the spec text for *this* module states the transition rule explicitly and arrsync.py was
+declared off-limits to change.
+
+**The two cadences (spec §9.1) collapse into one HTTP call per tick, not two.** The first
+implementation called `list_transfers(active_only=True)` every tick and, when the slow cadence
+was also due, *additionally* called `list_transfers(active_only=False)` — two round trips on a
+slow-due tick, the second one two whole calls (`mode=queue` + `mode=history` on SABnzbd) since
+the full-estate call already includes the active set. Corrected once a cadence-counting test
+proved it: on a tick where the slow poll is due, only the wider `active_only=False` call is
+made, and `_update_preflight` (which already filters to non-terminal transfers defensively)
+consumes it exactly as it would a narrower result.
+
+**`PreflightRow` gained an optional `download_id: str | None = None`, and `core/arrsync.py` got
+one additive line to populate it.** Spec §9.2 requires deduping an *arr Preflight row against a
+client Preflight row by exact `download_id` identity, "no heuristics" — but `PreflightRow` had no
+such field, and the *arr source (`core/arrsync.py._update_preflight`) never populated one from
+`QueueRecord.download_id`, which it has always carried. Widening the row (already an established,
+source-agnostic pattern) and adding one keyword argument to an existing `PreflightRow(...)` call
+site — `download_id=normalize_client_id(record.download_id) if record.download_id else None` —
+was judged not to violate "do not refactor `arrsync.py`": no control flow, matching logic, or
+existing behaviour changed, only one previously-uncaptured fact started being carried into an
+already-widening shared type. The alternative (dedupe by `(queue_id, title)` heuristics, matching
+the pre-existing settle/arr merge) would have directly contradicted the spec's own explicit "this
+needs no heuristics" instruction just to avoid the one-line touch. Flagged prominently in the
+session report for the user to confirm was the right call, given how emphatic the "don't touch
+arrsync.py" instruction was elsewhere in the same task.
+
+**§9.2's per-field merge lives in `api/jobs.py._merge_preflight_rows`**, extended from a two-way
+(*arr, settle) to a three-way (*arr, client, settle) merge: step 1 dedupes *arr/client rows by
+`download_id`, with the client's own value winning per-field wherever it actually reported one
+(never per-record, never when the client was silent on that field — §4.2 outranks §9.2 exactly as
+the spec numbers them); step 2 applies the pre-existing settle-wins-by-`(queue_id, title)` rule to
+the *result* of step 1, unchanged in its own logic. `core/preflight.py` still names none of the
+three sources, per its own governing rule.
+
+**`HealthResponse.client_sync_alive` mirrors `scheduler_alive` (the queue's own loop), not an
+"the way the *arr poller does" pattern — because no such pattern exists today.** The handoff
+prompt's instruction to "surface health the way the *arr poller does" doesn't hold: `/api/health`
+has never surfaced `ArrSyncScheduler.is_alive` at all. The closest actual precedent is
+`TransferQueue`'s own `scheduler_alive` boolean, which `client_sync_alive` now copies verbatim.
+Not scoped to also retrofit `arr_sync_alive` onto `/api/health` — that would be touching
+unrelated, working code outside this task's stated boundary.
+
+---
+
+## 2026-08-22 — rTorrent connector: endpoint choice, `raw_status` synthesis, and a `TORRENT_BASELINE` correction
+
+`prompts/2026-08-22-rtorrent-connector.md` (#21's dependency, `core/clients/rtorrent.py`). Second
+real connector, first torrent one. Everything below the endpoint choice is vendor-doc guesswork —
+no credentials exist for the live instance — and is enumerated risk-ranked in
+`docs/download-client-framework-spec.md` §13.6.
+
+**Endpoint: direct XML-RPC at `/RPC2`, MEASURED 2026-08-22.** All four candidate URLs on the live
+seedbox sit behind HTTP Basic auth: `/RPC2` and `/rutorrent/plugins/httprpc/action.php` both 401
+with realm `"ruTorrent Private Area"`; `/xmlrpc` 401s with a *different* realm (`"Private Area"`,
+a separate nginx location); `/rutorrent/plugins/rpc/rpc.php` 404s (absent). Chose `/RPC2` as the
+default and made the path a `ConfigField` (`rpc_path`) so a deployment can point elsewhere
+without a code change — this settles `docs/torrent-manager-spec.md` §10.1's open question (spec
+§15 #4), and it is now a cheap choice to reverse because §10's SSH-based deletion already removed
+the `erasedata` plugin from the critical path, which was the only thing that made the endpoint
+decision consequential.
+
+**Transport: `httpx` + stdlib `xmlrpc.client.dumps()`/`loads()`, never `ServerProxy`** (per the
+handoff prompt — `ServerProxy` is synchronous and would block the event loop). One POST per call;
+`_call` builds the body with `dumps()`, parses the response with `loads()`, and classifies the
+three-way error taxonomy (spec §4.2) plus a fourth judgment call: an XML-RPC `Fault` whose text
+looks like "this command does not exist" (`_looks_like_missing_method`, a substring heuristic
+against phrases like "could not find command") raises `CapabilityUnavailable`; every other fault
+raises `ClientError`. No credentials exist to confirm rTorrent's actual fault text for either
+case — flagged §13.6 #1, the highest-risk single guess in the module, because it decides which
+side of the load-bearing `ClientError`/`CapabilityUnavailable` split a fault lands on.
+
+**`raw_status` — rTorrent has no status string, so one is synthesized.** rTorrent's status is
+spread across four flags (`d.hashing`, `d.complete`, `d.is_active`, `d.state`), not a word.
+Rejected: (a) exposing a raw flag dump (`"h=0,c=1,a=1,s=1"`) — accurate but useless as the
+"client's own word" a display column shows; (b) inventing capitalized, SAB-shaped phrases
+(`"Downloading"`, `"Seeding"`) — this would look like a real vendor vocabulary and isn't one,
+misleading anyone who later assumes it is. **Chosen:** a single lowercase token —
+`"hashing"` / `"seeding"` / `"completed"` / `"downloading"` / `"paused"` / `"queued"` — composed
+from exactly the same four flags `map_phase` classifies from, via one shared function
+(`_classify_token`). This is not circular: rTorrent has no independent display word for
+`map_phase` to translate *from*, so the most honest synthesis is the same classification a human
+debugging a row would want to see next to the phase it produced — `raw_status` and `phase` can
+never disagree with each other for a single torrent, by construction. The PAUSED/QUEUED split
+(incomplete + inactive) is this connector's own elaboration on the prompt's simpler guidance,
+using `d.state` (has the download ever been `d.start`ed) as the tiebreaker `d.is_active` alone
+doesn't give — both are non-terminal phases, so a wrong split costs nothing a caller would act on
+differently, unlike a terminal/non-terminal confusion; still flagged §13.6 #2 as unverified.
+
+**`remove` is `d.stop` then `d.erase` — no code path in the module can construct
+`d.custom5.set`/`d.delete_tied`.** Not merely "unused" — those method names appear nowhere in
+`core/clients/rtorrent.py` at all. `tests/fake_rtorrent.py` reinforces this from the other side:
+any RPC method the fixture doesn't explicitly recognise (including those two, on purpose) answers
+the same "could not find command" fault a bare rTorrent gives for a genuinely unsupported command,
+so a regression that ever tried to call them would fail loudly rather than silently succeeding
+against the fixture.
+
+**A real trap caught before it shipped: infohash case on the way *back* into rTorrent.**
+`normalize_client_id` (spec §7.1) lowercases an infohash for lftpweb's own storage/comparison, so
+every `client_id` this connector's public methods receive is lowercase. But every source this
+repo has for rTorrent's own hash case says uppercase, and rTorrent's hash lookup is plausibly
+case-sensitive (unverified) — sending a lowercased id straight into `d.stop`/`d.erase`/`d.pause`/
+etc. risked silently failing to find the item on a case-sensitive deployment. Fixed with one
+helper, `_to_rtorrent_hash` (`.upper()`), applied at every per-item call site, and *tested*: the
+fixture stores torrents by uppercase hash with exact-match (not case-folded) lookup specifically
+so this regression is exercisable — `test_per_item_calls_send_the_hash_back_uppercase` fails if
+the uppercasing is ever removed. Flagged §13.6 #3 (high risk: wrong, this breaks every
+pause/resume/remove call outright, though never a data-safety issue since `remove` never deletes
+data itself).
+
+**`content_path` reads `d.base_path=`, not `d.directory=`** — chosen because `base_path` is the
+full path to the actual content (directory *and* filename for a single-file torrent), where
+`directory` would only give the parent directory for that case, misleading as a "content path."
+Per spec §1.1 this is the *seeding* location, not the hardlinked completed-folder copy; that
+copy is invisible to rTorrent's API by design, which is why spec §11.1b matches on inode.
+
+**`Field.CATEGORY` reads `d.custom1=`, kept `NATIVE`, and is the guess this module trusts
+least.** `d.custom1` is a generic per-download user slot with no core rTorrent meaning; ruTorrent's
+label plugin is documented to store label text there *by convention*, not by any core contract,
+and nothing confirms this deployment's ruTorrent (if any) follows that convention or that nothing
+else writes into the same slot (`docs/download-client-api-survey.md` §2's own `d.custom5`
+collision warning, generalized to `d.custom1`). Declared `NATIVE` anyway rather than `NONE`
+because a populated-but-possibly-wrong label is more useful to spec §8.3's category → queue
+mapping than an always-empty field — but flagged §13.6 #4 precisely so this reasoning is
+revisited once a live capture exists.
+
+**A pre-existing inconsistency found and corrected at the connector, not the baseline:**
+`TORRENT_BASELINE` (`core/clients/base.py`) declares `Field.SEED_TIME_S` as `Support.NATIVE` with
+no note — but spec §4.3's own canonical worked example is this exact field ("rTorrent has no
+seed-time field... a `derived` capability carries a note, because the semantics differ"), and
+this connector's own handoff prompt repeats the instruction explicitly. `RtorrentClient.
+capabilities` overrides it back to `DERIVED` with the wall-clock-since-completion caveat spec
+§4.3 asks for. **The baseline itself was left unchanged** — fixing `TORRENT_BASELINE` would also
+silently change what every *future* torrent connector inherits by default, which is a larger,
+separate decision than this connector's own scope; noted here and in spec §13.6 #5 so a future
+session doesn't have to rediscover the mismatch from scratch.
+
+**`free_space(path)` has no generic answer in rTorrent's own vocabulary** — `d.free_diskspace` is
+answered *per download* (and is itself the minimum across the devices that download's files span,
+spec §12's own trap), not per arbitrary filesystem path. Implemented as best-effort: find a
+currently-listed transfer whose `content_path` sits at or under the requested `path`, and read
+*its* `d.free_diskspace`; raises `ClientError` (not `CapabilityUnavailable` — the capability isn't
+in question, there is simply no torrent to answer through right now) when nothing matches. Lower
+priority than the other guesses (§13.6 #6) since #21, `free_space`'s real consumer, is not in
+scope yet.
+
+---
+
+## 2026-08-22 — SABnzbd auth failures: a new `ClientAuthenticationFailed`, and `test_connection` now authenticates
+
+`prompts/done/2026-08-22-sab-auth-error-handling.md`. Corrects `core/clients/sabnzbd.py`
+against **measured** SABnzbd 5.1.1 behaviour (spec §13.4 #9/#10, GitHub #23): `mode=version` is
+unauthenticated (any key, or none, is accepted), and every other mode answers a bad key with
+**HTTP 403, `text/html`, body `"API Key Incorrect"`** — not the `{"status": false, "error":
+...}` JSON-on-200 shape the connector originally assumed from vendor docs.
+
+**Fixed the fixture first and watched the suite go red before touching the connector**
+(`tests/fake_sabnzbd.py`, then `core/clients/sabnzbd.py`) — the fixture encoded the identical
+wrong assumption the connector did, which is exactly why 1811 green tests missed this the first
+time (the second occurrence of the `IMPORT_EVENT_TYPES = {3}` failure shape, spec §13.2). Two
+tests went red from the fixture change alone, with the connector untouched:
+`test_connection_bad_api_key_raises_client_error_not_unreachable` (a bad key on `mode=version`
+stopped raising anything at all — it now tests as successful, exactly reproducing #23's live
+symptom) and `test_test_connection_failure_leaves_a_previously_persisted_set_intact`
+(`bad_api_key_mode` no longer failed `test_connection`). Both went green again once the
+connector was corrected, with no further test edits needed for either.
+
+**New `ClientAuthenticationFailed(ClientError)`** (`core/clients/errors.py`), not
+`ClientUnreachable` and not `CapabilityUnavailable`. Not `ClientUnreachable`: the two facts are
+orthogonal (SABnzbd answered fine, it just refused the key), and `ClientUnreachable`'s
+back-off-and-retry contract is wrong for a durably wrong credential — retrying will not fix it.
+Not `CapabilityUnavailable`: that type is reserved for the client explicitly saying "I cannot do
+this" (spec §4.2), which `degrade_from_error` is structurally the only path allowed to act on; a
+bad key says nothing about what the client supports, and letting it degrade a capability would
+reproduce the v0.2.4 blank-queue incident one layer up, one config typo away instead of one bad
+network minute away.
+
+**`_get` keys the auth failure off the response *body*, not the bare status code** — a 403
+whose body doesn't contain SABnzbd's own recognisable text ("api key incorrect", matched
+lowercased) still falls through to a plain `ClientError`. An unrelated 403 (a reverse proxy, a
+WAF sitting in front of the seedbox) exists in the wild and must not be misreported as "your
+API key is wrong."
+
+**`test_connection` now makes two calls, not one**: `mode=version` still supplies reachability
+and the version string (and is still where the redacted capture, spec §13.3, fires — unchanged),
+and a second, authenticated `self._get("queue")` actually validates the key. Rejected folding
+this into a single `mode=queue` call: MEASURED, `mode=queue`'s response has no top-level
+`version` field, and losing the version report to save one round trip wasn't worth it for a
+user-triggered, low-frequency call. `_get("queue")`'s failure reuses the exact same
+`ClientAuthenticationFailed` path every other authenticated method now goes through, rather than
+a second, parallel hand-rolled check living only in `test_connection`.
+
+**`api/settings_clients.py`'s save-on-test flow was explicitly left alone**, per the user's
+prior deferral pending a Settings rework — no change to when a test runs, what blocks a save, or
+the endpoint's response shape. The endpoint's existing `except ClientError` branch already
+catches `ClientAuthenticationFailed` generically (it's a subclass) and reports
+`error_class: "ClientError"`, same as before; a more specific `error_class` for this case is
+left for that later rework rather than done piecemeal here.
+
+---
+
+## 2026-08-22 — client base paths: detected + SSH-verified, and save-on-test
+
+`prompts/done/2026-08-22-client-base-paths-detected.md`. Two changes that ship together:
+
+**Base paths are detected from the client and SSH-verified, not typed in** (spec §8.2
+correction). The earlier reasoning — "the user configures the real roots because rTorrent's
+`directory.default` will never mention the completed folder it hardlinks into" — was correct
+about the fact and wrong about the conclusion: that folder is the queue's `remote_path`, which
+lftpweb already knows on its own; it never needed a connector to name it. The real reason user
+input is ever needed is path-namespace translation (a containerised client's own view vs.
+lftpweb's SSH-visible view), which the earlier wording never named. Mirrors `path_queue.
+arr_visible_path` (migration 018), inverted: `download_client_base_path.path` is the SSH-visible,
+authoritative side; the new `client_path` column records the client's own view only when it
+differs, for display/diagnosis alone. `BasePath.label` (a free string) became `BasePath.kind`
+(`BasePathKind`: `content`/`working`/`unknown`) — the role was already knowable from which
+config key a connector read a path from, so leaving it as an unclosed string was pushing a
+solved classification question needlessly wide.
+
+**`verified` / `not_found` / `unverified` are kept as three states, not collapsed to two.**
+`core/browse.py.remote_directory_error`'s own docstring already drew this line for save-time
+path validation elsewhere in this codebase — a clean "no such directory" is a verified fact; an
+ambiguous failure (permission, protocol, no SSH connection to try at all) is not the same fact
+just because both mean "can't use this path right now." Collapsing them would tell a user their
+path is wrong when lftpweb simply couldn't look, which is a worse failure mode than either state
+individually.
+
+**`core/clients/detection.py` is deliberately two functions, not one** (`report_base_paths` /
+`verify_reported_paths`), so each half is unit-testable without a live SSH connection (the
+former needs only a `DownloadClient` stub, the latter only something that duck-types
+`asyncssh.SFTPClient.stat`, the same fake-SFTP pattern `tests/test_browse.py` already uses).
+`report_base_paths` is tolerant of *any* exception, not just the declared `ClientError`
+taxonomy — a connector whose `list_base_paths` isn't wired up yet (`NotImplementedError`) must
+be exactly as harmless as one that fails for a real, declared reason.
+
+**Save-on-test (spec §3a): an enabled instance's test runs against the submitted payload, never
+a stored row.** On create there is no row yet; on update, the secret half of the config to test
+is either the submitted secret (if the request named one) or the existing encrypted secret
+decrypted — never a stripped-down stand-in for what will actually be persisted. A failing test
+on an `enabled: true` save raises before any write, so create persists nothing at all and update
+leaves the existing row completely untouched (verified by row-count/row-equality assertions,
+not just the HTTP status). `enabled: false` never tests and always saves, including a *disabling*
+update on a previously-enabled instance that has since gone bad — deliberately not paired with
+any force/save-anyway flag, since the disable path already is the escape hatch.
+
+**Disabling an update leaves previously-probed capabilities/version untouched, rather than
+clearing them.** They're still the last known truth about a real instance; only a fresh
+*successful* test (which only ever runs when `enabled: true`) resets them to the connector's
+static declaration, mirroring the standalone `/test` endpoint's own "layer 3 cleared by the next
+successful probe" rule.
+
+**Detection lives only in the standalone `POST /clients/{id}/test` endpoint's response, not in
+create/update.** A brand-new instance has no id yet, so there's nothing for a pre-save detection
+call to attach to; the natural flow is save (possibly disabled, to skip the connectivity test),
+click Test to see capabilities *and* detected base paths, then edit to accept/translate them and
+save again. This keeps `POST`/`PUT /clients` scoped to "does this config work," not conflated
+with "what did it find."
+
+---
+
+## 2026-08-22 — download-client connector framework, stage 1b-ii (frontend: Settings → Clients)
+
+`prompts/done/2026-08-22-client-framework-stage1b-frontend.md`. Adds `frontend/src/pages/
+settings/ClientsTab.tsx`, its two pure-logic helpers (`lib/clientCapabilities.ts`,
+`lib/clientCategoryInference.ts`), the `api/client.ts`/`api/types.ts` wiring for
+`/api/settings/client-types` and `/api/settings/clients*`, the `Settings → Clients` nav entry,
+and the README's recommended-seedbox-layout write-up. No backend changes.
+
+**Category → queue inference is computed entirely client-side from the instance's own
+configured base paths and each existing queue's `remote_path` — it never calls a live
+`list_base_paths` round trip against the connector.** Spec §8.3's own wording ("infer the
+mapping from existing queue remote paths against the client's `list_base_paths` result") reads
+as if the *client's own* answer drives the inference. But spec §8.2 is explicit that
+`list_base_paths` is a prefill only, never authoritative, and the user's own configured base
+paths are the real roots the safety-critical containment check (§10.2) trusts. Since the
+inference only needs *some* set of root paths to match queue remote paths against, and the
+instance's already-configured (or being-typed) base paths are the authoritative set the spec
+itself says to prefer, computing the proposal from those — rather than adding a new endpoint to
+call the connector live just to render a Settings-page suggestion — avoids a network round trip
+to the download client on every visit to this tab and avoids a backend change this task's
+handoff prompt asked to justify before making. If a later stage wires `list_base_paths` up as a
+live prefill for the base-paths field itself, this inference should switch to reading *that*
+result too, additively, not as a replacement for the configured-base-paths input it already has.
+
+**The capability readout's `none`-support fallback text reuses the connector's own baseline
+`note` verbatim when one exists, and only synthesizes a sentence from the field's display label
+when the declaration truly carries none.** Several `USENET_BASELINE`/`TORRENT_BASELINE` notes
+read a little developer-flavored ("no ratio (spec §5)") rather than polished end-user copy;
+rewriting them in the UI layer would have meant maintaining a second, parallel set of "why not"
+strings that could drift from the framework's own declared reasoning. Showing the backend's own
+note is judged more honest than a prettier UI-authored fiction, per this task's own instruction
+to just be honest rather than to be polished.
+
+**This is the first component-level (render) test for a Settings tab.** `QueuesTab.test.ts`'s
+own header comment (predating this task) says "no component-render harness for Settings tabs in
+this suite," but `WhatsNewDialog.test.tsx`/`VersionLink.test.tsx` (2026-08-16, non-Settings)
+already established one — `createRoot`/`act`, no `testing-library` dependency — and this task's
+required cases (derived-capability label+note, disabled-with-reason, failed-test-preserves-
+capabilities) are genuinely about rendered output, not just pure predicates. `ClientsTab.
+test.tsx` reuses that existing harness rather than inventing a second one or stretching pure-
+function tests to cover a rendering guarantee they can't actually prove.
+
+---
+
+## 2026-08-22 — download-client connector framework, stage 1b (backend: instance row, API, test-connection)
+
+`prompts/done/2026-08-22-client-framework-stage1b-backend.md`, building migration
+`027_download_clients.sql` (three tables: `download_client`, `download_client_base_path`,
+`download_client_category`), `backend/lftpweb/api/settings_clients.py`, and their tests.
+Backend only — no Settings page, no generic connector form, no README write-up (stage 1b-ii);
+no poller, no Preflight source (stage 2). `core/arrsync.py` untouched.
+
+**`httpx`'s own default request logging was found leaking the SABnzbd API key into the log,
+completely bypassing `core/clients/capture.py`'s "redact at the point of capture" discipline** —
+found by this task's own capture test, which failed against a *raw* key on an `httpx: HTTP
+Request: GET ...&apikey=<real key>...` line even though `SabnzbdClient.test_connection`'s own
+redacted capture line, one below it, was correctly redacted. `httpx` logs every outgoing
+request's full URL at INFO by default; nothing in `core/logsetup.py`'s `_THIRD_PARTY_FLOORS`
+constrained it (only `aiosqlite`/`asyncssh`/`websockets` had floors, for noise, not leakage).
+Fixed by adding `"httpx": logging.WARNING` to that dict — same mechanism, same file, and the
+existing `LFTPWEB_DEBUG_LIBS` escape hatch now covers it too. This is a genuine, if narrow,
+security-relevant fix outside this task's originally scoped file list
+(`backend/lftpweb/logsetup.py`); recorded here rather than silently folded in because the
+handoff prompt named specific files as off-limits and this wasn't one of them, but it also
+wasn't explicitly named as in-scope. Without it, every future connector whose secret rides a
+request URL (any client using query-string auth, not just SABnzbd) would leak it identically,
+so the fix belongs in the shared third-party-floor mechanism rather than in each connector.
+
+**`tests/fake_sabnzbd.py` gained one test-only field, `echo_key_in_version_body`** (off by
+default). The task's own test list asks for proof that "an API key present in a request URL
+does not reach the log" **with the key present in both a URL and a body** — but SABnzbd's real
+`mode=version` response never echoes the key back in its body under any documented shape, so the
+fixture could not otherwise exercise that half of the assertion. A minimal, explicitly-commented
+opt-in knob was added rather than skipping that half of the requirement.
+
+**Base-path save-time validation reuses `settings_queues.py`'s existing best-effort asymmetry
+for host *unreachability* specifically** (`core/browse.py.remote_directory_error`'s own
+docstring: "deciding that an ambiguous failure means 'allow the save' is the caller's job, not
+this function's") rather than inventing a stricter "always block" rule the word "mandatory" in
+spec §8.2 might otherwise suggest. Only a clean, live "no such directory" answer from the
+seedbox blocks a save; an unconfigured, unreachable, or `credentials_need_reentry` host still
+allows it, exactly like a queue's own `remote_path`. Flagged in the stage-1b report as a
+judgment call rather than silently narrowed.
+
+**Secrets are all-or-nothing per instance, not merged per declared key.** A connector's schema
+may in principle declare more than one `kind="secret"` field, but `secret_enc` stores them all
+encrypted together as one JSON blob (mirroring `arr_instance.api_key_enc`'s single-column
+shape). An update either resends every secret key it wants configured, or none at all — omitting
+all of them keeps the stored ciphertext blob completely untouched, byte for byte, with no
+decrypt-merge-reencrypt round trip and no `DecryptionError` exposure on a plain "didn't touch the
+secret" update. SABnzbd declares exactly one secret field today, so this hasn't yet been
+exercised by a real multi-secret connector.
+
+**`DownloadClient` has no `aclose`/context-manager contract in its ABC** — only `SabnzbdClient`
+declares `aclose`/`__aenter__`/`__aexit__` itself. `api/settings_clients.py`'s test-connection
+endpoint calls `getattr(client, "aclose", None)` rather than assuming every future connector
+manages its transport the same way. Flagged in the stage-1b report as a spec gap rather than
+silently resolved by adding an abstract method to a stage-0 module this task was told to leave
+alone except where genuinely required.
+
+---
+
+## 2026-08-22 — download-client connector framework, stage 1a (SABnzbd connector)
+
+`prompts/done/2026-08-22-client-framework-stage1a-sabnzbd.md`, building
+`backend/lftpweb/core/clients/sabnzbd.py`, `backend/lftpweb/core/clients/capture.py`, the fake
+`tests/fake_sabnzbd.py`, and their tests. No database table, migration, settings API, frontend,
+or poller — that is stage 1b. **Every status mapping, field-to-endpoint pairing, and parsing
+choice in this connector is authored from vendor documentation (sabnzbd.org's API wiki,
+2026-08-22) and is UNVERIFIED against a live SABnzbd instance** — every such constant carries
+that provenance in its own docstring, on purpose, after this repo's `IMPORT_EVENT_TYPES = {3}`
+defect (a fake *arr fixture encoding the identical wrong guess as the production code it was
+meant to test).
+
+**A real bug caught during testing, worth recording because it is the kind of mistake the
+"doc-derived" discipline exists to surface early.** SABnzbd's action endpoints
+(`name=delete`/`pause`/`resume`/`change_cat`) answer `{"status": false}` for a routine, non-error
+outcome — "this id was not found here" — indistinguishable at first glance from the same
+`status: false` shape SABnzbd's own bad-API-key response uses. The first cut of `_get()`
+treated any `status: false` as a hard `ClientError`, which broke `remove()`'s own
+queue-then-history fallback (a "not in the queue" answer was never supposed to be an error at
+all). Fixed by requiring a truthy `error` key alongside `status: false` before raising —
+doc-derived, UNVERIFIED itself, and flagged in the stage-1a report as one more thing a live
+capture (spec §13.3) should confirm.
+
+**`Field.ADDED_AT` is overridden from `USENET_BASELINE`'s `NATIVE` to `Support.NONE`** for this
+connector specifically. Neither `mode=queue` nor `mode=history`, per vendor docs, appears to
+expose an "added/queued" timestamp (`history`'s own `completed` is the *finish* time). Declaring
+it `NATIVE` and then simply never populating it would have been exactly the mistake spec §2.2
+warns against ("a field declared and returned `None` is worse than one declared absent") — so
+it is declared unsupported instead, pending stage 1b's live capture proving otherwise.
+
+**`remove()` tries the queue delete first, then falls back to a history delete** — spec §10.1's
+`remove` vocabulary doesn't distinguish which side an id lives on, and SABnzbd's queue/history
+delete are two different calls. **`del_files=0` is passed explicitly on both**, never omitted
+and never left to whatever SABnzbd's own undocumented default is — the single safety-critical
+line in the method, since spec §10.1 requires `remove` to never delete data.
+
+**`free_space` reads `diskspace2`/`diskspacetotal2` off the `mode=queue` response** (spec's own
+survey note: "the cheapest free-space source of the five") and ignores its own `path` argument
+entirely — vendor docs describe SABnzbd's two diskspace pairs as tied to its own configured
+temporary/complete folders, with no per-path selection possible. Which of the two numbered pairs
+is actually the "complete" folder is itself a doc-derived guess (`diskspace2`), flagged in the
+stage-1a report as needing live confirmation — if a capture shows the pairing reversed, only
+the index this reads should change, not the surrounding logic.
+
+**`core/clients/capture.py`'s redaction helper handles two distinct secret shapes, not one**:
+`redact_secret` for a known literal value the caller holds in plaintext (SABnzbd's `apikey`
+query parameter — a plain substring replace, since the exact value is known), and
+`redact_announce_url` for a secret embedded in a URL under a tracker-specific parameter name the
+helper doesn't need to know (spec §7.3, for the rTorrent connector stage 2+ onward) — reduces
+any URL to `scheme://host[:port]` regardless of where in it a passkey sits. Redaction runs
+before capping (`capture_response`), so a secret straddling the truncation boundary is always
+fully collapsed to a fixed-width marker before the length check ever applies — a truncated half
+of a real secret can never survive into a log line.
+
+## 2026-08-22 — download-client connector framework, stage 0 (issue #18/#21 foundation)
+
+`prompts/done/2026-08-22-client-framework-stage0.md`, building
+`docs/download-client-framework-spec.md`'s interface layer: `backend/lftpweb/core/clients/`
+(`errors.py`, `models.py`, `base.py`, `__init__.py`) plus `tests/fake_client.py` and
+`tests/test_clients_framework.py`. No real client is contacted — SABnzbd is stage 1.
+
+**Operation vs. field, restated in code terms.** `Operation` (13 members) governs what a
+caller may *ask the client to do*; `Field` (12 members, deliberately excluding the four
+always-present `Transfer` attributes — `client_id`/`name`/`phase`/`raw_status` — which are
+never subject to capability declaration at all) governs what a returned record may *carry*.
+Keeping them as two separate closed `StrEnum`s rather than one flat vocabulary is what lets
+`CapabilitySet.supports()` answer "can I call `recheck`?" and "can I filter on `seed_time_s`?"
+without either question polluting the other's enum with irrelevant members.
+
+**`remove_with_data` is absent from `Operation` because deletion is not a connector's job at
+all** (spec §10.1): `remove` unregisters the item and leaves the data; lftpweb deletes the
+bytes itself over SSH, as a separate step no connector ever sees. This also means stage 0 never
+had to model the ruTorrent `erasedata`-plugin mess the survey found — that entire failure mode
+left the vocabulary before it was ever drawn.
+
+**The no-database-handle guarantee is structural, not documented discipline**: `DownloadClient.
+__init__(self, *, config: Mapping[str, Any])` takes connection config only. There is no
+optional `session`/`conn` parameter to "just this once" pass a database handle through — adding
+one is a design regression, not a convenience, per the class's own docstring.
+
+**`core/clients/` is the first subpackage under `core/`**, previously flat. Justified the same
+way the spec flags it: 7–10 adapter modules plus four framework modules would make a flat
+`core/` unreadable, and this is called out rather than done silently.
+
+**Three further decisions made during the build, not dictated verbatim by the spec:**
+
+1. **`CapabilitySet` exposes two different merge operations, not one**, because "a connector's
+   static declaration overriding a baseline" (spec §5, authoring time, may raise or lower
+   support freely) and "a probed/runtime-degraded layer narrowing a static declaration" (spec
+   §4.1, runtime, may only lower) are genuinely different operations that the spec's prose
+   uses the word "override" for interchangeably. `overridden()` is unconstrained (baseline →
+   connector's own static truth); `narrowed_by()` enforces the rank check (`NONE < DERIVED <
+   NATIVE`) and is the only path `degrade_from_error()` is allowed to use. Conflating them
+   into one method would have made the narrowing rule impossible to also use for legitimate
+   authoring-time overrides in the opposite direction.
+2. **`project_transfer()` turns spec §2.2's "a connector must never declare a field it cannot
+   populate" from an assertion every connector's author must remember into a structural
+   guarantee**: it nulls any field a connector's own `capabilities` declares `Support.NONE`,
+   and every connector's parser is expected to route its output through it once. This is the
+   same move spec §1 already makes for the database-handle rule — enforce it in the shape of
+   the code, not by convention — generalized to a second rule the spec only stated as an
+   assertion to test for.
+3. **The three error types are not fully flat siblings**: `ClientError` is the taxonomy's base
+   class (raised directly for "failed, but neither of the other two reasons applies"), with
+   `ClientUnreachable` and `CapabilityUnavailable` as subclasses. The conformance suite checks
+   `type(exc)` rather than `isinstance`, so this hierarchy doesn't weaken "only three types
+   escape" into a tautology — but it does mean a caller that only wants "catch anything
+   connector-related" can catch `ClientError` alone, which the spec's flat table doesn't rule
+   out and the taxonomy's own contrast with `ArrClientError` (which *is* one flat class)
+   suggested was in scope.
+
+**Two things flagged back to the spec rather than silently resolved (see the stage-0 report
+for the full detail):** the exact per-key mapping from spec §5's prose ("queue, history,
+categories, paths, free space, pause, remove") onto `USENET_BASELINE`/`TORRENT_BASELINE`'s 25
+precise enum entries is this module's own reasonable reading, not a literal transcription —
+`list_files`/`set_label`/`resume` in particular aren't named in that prose at all. And spec
+§6.2's "no field is declared that the connector cannot populate" and "only the three error
+types escape" conformance checks can only be made genuinely registry-generic once a second
+connector with its own controllable failure/data state exists (stage 1's fake SABnzbd) — stage
+0 tests both directly against `FakeDownloadClient` instead.
+
+---
+
 ## 2026-08-21 — bandwidth is two values: reversing "one control, one setting" one day later
 
 `prompts/done/2026-08-21-bandwidth-ceiling-and-autocommit.md`, reversing

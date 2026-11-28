@@ -9,7 +9,12 @@
 // box's own display logic lives here, unit-tested, rather than inlined in
 // `components/PreflightBox.tsx`.
 
-import type { PreflightRowOut, SettleSettingsOut } from '../api/types'
+import type {
+  PreflightRowOut,
+  PreflightUnattributedClientOut,
+  PreflightUnboundClientOut,
+  SettleSettingsOut,
+} from '../api/types'
 import { formatBytes, formatEta, percentValue, settleWaitLabel } from './format'
 
 /** The page-size selector's own default -- "5 rows by default" is the user's own original
@@ -205,6 +210,92 @@ export function preflightChipLabel(row: Pick<PreflightRowOut, 'source' | 'status
  * blocking the tooltip from rendering. Always non-null for a non-*arr row (`settleWaitLabel`
  * itself never returns `null`), unlike the *arr branch above.
  */
+/** One badge's worth of provenance -- exactly what `SourceChip` (`components/PreflightBox.tsx`)
+ * needs to render a brand logo or a plain text chip, nothing else (no status, no size -- that's
+ * `preflightDetailEntries` below, for the expand).
+ */
+export interface PreflightBadge {
+  source: string
+  source_kind: string | null
+  source_label: string
+}
+
+/** Which badge(s) a row renders (finding #3, 2026-08-23: "we should show a sonarr AND a SAB
+ * icon"). **Exactly one badge per contributor, never an empty second slot**:
+ *
+ * - A merged row (`row.contributors.length === 2`, *arr then client, `core/preflight.py.
+ *   PreflightRow.contributors`'s own docstring) renders one badge per contributor -- both the
+ *   *arr's and the client's own provenance, independent of which one won the field-level merge
+ *   (§9.2 governs precedence, not which badges show).
+ * - A standalone row (`contributors` empty) renders exactly one badge from the row's own
+ *   top-level `source`/`source_kind`/`source_label` -- unchanged from before this task for an
+ *   *arr row, and **newly shown** for a standalone client row (finding #3's own request read
+ *   literally: a client's own icon is provenance too, not only an *arr's).
+ * - A settle row (`contributors` always empty; settle wins outright over a merged arr/client row
+ *   rather than folding into one) renders **no** badge -- `components/PreflightBox.tsx`'s own
+ *   established reasoning: lftpweb itself is the source, and there is no brand to name.
+ */
+export function preflightBadges(
+  row: Pick<PreflightRowOut, 'source' | 'source_kind' | 'source_label' | 'contributors'>,
+): PreflightBadge[] {
+  if (row.contributors.length > 0) {
+    return row.contributors.map((c) => ({
+      source: c.source,
+      source_kind: c.source_kind,
+      source_label: c.source_label,
+    }))
+  }
+  if (row.source === 'settle') return []
+  return [{ source: row.source, source_kind: row.source_kind, source_label: row.source_label }]
+}
+
+/** One contributor's own raw detail, for the row's expand (finding #6, 2026-08-23: "add a
+ * preflight expand option that shows more detail"). Information only -- `source_label` (which
+ * client/instance), `status_label` (that source's own raw wording, unmodified), and `sizeLabel`
+ * (that source's own size/remaining, through the identical `preflightSizeLabel` formatting the
+ * row's own figure column already uses, never a second formatting rule). Mirrors
+ * `preflightBadges` above: one entry per contributor on a merged row, or the row's own single
+ * view standalone -- **never a fetch**, everything here is already present on the response this
+ * box already holds (§4.6's "framed as a cache": re-fetchable, safe to discard, never a second
+ * source of truth).
+ */
+export interface PreflightDetailEntry {
+  source: string
+  source_kind: string | null
+  source_label: string
+  status_label: string | null
+  sizeLabel: string | null
+}
+
+export function preflightDetailEntries(
+  row: Pick<
+    PreflightRowOut,
+    'source' | 'source_kind' | 'source_label' | 'status_label' | 'size_bytes' | 'size_remaining_bytes' | 'contributors'
+  >,
+): PreflightDetailEntry[] {
+  if (row.contributors.length > 0) {
+    return row.contributors.map((c) => ({
+      source: c.source,
+      source_kind: c.source_kind,
+      source_label: c.source_label,
+      status_label: c.status_label,
+      sizeLabel: preflightSizeLabel({
+        size_bytes: c.size_bytes,
+        size_remaining_bytes: c.size_remaining_bytes,
+      }),
+    }))
+  }
+  return [
+    {
+      source: row.source,
+      source_kind: row.source_kind,
+      source_label: row.source_label,
+      status_label: row.status_label,
+      sizeLabel: preflightSizeLabel(row),
+    },
+  ]
+}
+
 export function preflightChipTooltip(
   row: Pick<
     PreflightRowOut,
@@ -222,4 +313,71 @@ export function preflightChipTooltip(
   return row.download_client
     ? `Downloading from "${row.download_client}" — reported by ${row.source_label}`
     : `Reported by ${row.source_label}`
+}
+
+/** The unattributed-clients banner's own detail clause (round 4, 2026-08-23, live evidence): the
+ * count alone told a user *that* a client had unattributable items, never *which* categories to
+ * go map -- a client that already had `ar-tv` mapped was left guessing what else needed one.
+ * `no_category_count` is called out distinctly from `categories` -- "this client isn't labelling
+ * its downloads" and "reported a category with no mapping" are different problems with different
+ * fixes, and conflating them would send a user chasing a mapping that was never the issue.
+ *
+ * Composes only the "in ar-movies" / "1 with no category" clause(s); `PreflightBox.tsx` wraps
+ * this in the client name and the "reports N items ... none attributable" framing so the two
+ * pieces of copy are never allowed to drift out of sync with each other.
+ */
+export function unattributedClientDetail(
+  info: Pick<PreflightUnattributedClientOut, 'count' | 'categories' | 'no_category_count'>,
+): string | null {
+  const clauses: string[] = []
+  if (info.categories.length > 0) {
+    clauses.push(`in ${info.categories.join(', ')}`)
+  }
+  if (info.no_category_count > 0) {
+    clauses.push(
+      info.no_category_count === info.count
+        ? 'with no category'
+        : `${info.no_category_count} with no category`,
+    )
+  }
+  return clauses.length > 0 ? clauses.join(', ') : null
+}
+
+/** The "connected, but contributing nothing" banner's own detail clause (this task, spec §8.3
+ * round 7's own named gap, `docs/decisions.md`'s 2026-08-31 entry -- the live incident this
+ * closes: an enabled SABnzbd instance polling perfectly while all four of its observed categories
+ * sat `excluded: true, queue_id: null`, contributing zero Preflight rows with nothing anywhere
+ * saying so). Mirrors `unattributedClientDetail` above -- composes only the count clause,
+ * `components/PreflightBox.tsx` wraps it in the client name and the surrounding sentence, so the
+ * two pieces of copy can't drift out of sync with each other.
+ *
+ * **Wording is deliberately plain and never implies the exclusion default was a mistake** (the
+ * handoff prompt's own instruction) -- "excluded" is this app's own ordinary word for the state
+ * already (Settings -> Clients' own category control, the disk review page's "Excluded content"),
+ * not jargon being introduced here; what changes is only that a client stuck entirely behind it
+ * now says so, rather than staying silent.
+ *
+ * - `category_count === 0`: the instance has never observed a category at all (no poll has
+ *   landed yet, or a fresh install) -- `'no category observed yet'`, distinct from the "observed
+ *   some, all excluded" case below, since the fix is different (wait for a poll / click Test,
+ *   not go bind something that doesn't exist yet).
+ * - `excluded_count === category_count` (and `> 0`): the exact shape the live incident measured
+ *   -- `'N categories observed, all excluded'`.
+ * - Otherwise: at least one category is merely **undecided** (neither bound nor excluded) rather
+ *   than excluded -- `'N categories observed, M excluded'` when some are, or just `'N categories
+ *   observed'` when none are, so "undecided" is never misreported as "excluded."
+ */
+export function unboundClientDetail(
+  info: Pick<PreflightUnboundClientOut, 'category_count' | 'excluded_count'>,
+): string {
+  const { category_count: categoryCount, excluded_count: excludedCount } = info
+  if (categoryCount === 0) return 'no category observed yet'
+  const categoryWord = categoryCount === 1 ? 'category' : 'categories'
+  if (excludedCount === categoryCount) {
+    return `${categoryCount} ${categoryWord} observed, all excluded`
+  }
+  if (excludedCount > 0) {
+    return `${categoryCount} ${categoryWord} observed, ${excludedCount} excluded`
+  }
+  return `${categoryCount} ${categoryWord} observed`
 }

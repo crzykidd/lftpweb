@@ -181,7 +181,12 @@ function NumberField({ label, help, hint, value, step, min = 0, onChange }: Numb
 // ever overwritten by the server's response (they're read-only, computed from
 // core/settle.py's own constants), so these two values just need to not flash something
 // implausible for the one render before the fetch lands.
-const SETTLE_EMPTY: SettleSettingsOut = { enabled: true, required_scans: 2, min_age_s: 60 }
+const SETTLE_EMPTY: SettleSettingsOut = {
+  enabled: true,
+  client_skip_enabled: true,
+  required_scans: 2,
+  min_age_s: 60,
+}
 
 /** Settings → Transfer's "the settle gate" section (prompts/open-issues.md #2,
  * `core/settle.py`; UI built in prompts/2026-08-12-settle-gate-followups.md). A self-contained
@@ -209,6 +214,25 @@ function SettleGateSection() {
     setSaved(false)
     try {
       const result = await putSettleSettings({ enabled })
+      setSettings(result)
+      setSaved(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // Stage 2b of #18 (prompts/2026-08-23-settle-gate-skip.md), reworked 2026-08-29
+  // (prompts/done/2026-08-29-settle-verify-under-existing-toggle.md) -- its own independent
+  // save, same shape as `handleToggle` above, so toggling one checkbox never round-trips (or
+  // risks clobbering, absent the backend's own merge) the other's value.
+  const handleClientSkipToggle = async (client_skip_enabled: boolean) => {
+    setError(null)
+    setSaving(true)
+    setSaved(false)
+    try {
+      const result = await putSettleSettings({ client_skip_enabled })
       setSettings(result)
       setSaved(true)
     } catch (err) {
@@ -252,6 +276,32 @@ function SettleGateSection() {
         only if your seedbox's landing path is atomic end to end (e.g. hardlinked torrent
         pickup) and you want to shed that latency entirely.
       </p>
+      {!loading && (
+        <>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.client_skip_enabled}
+              disabled={saving}
+              onChange={(e) => handleClientSkipToggle(e.target.checked)}
+            />
+            <span className={labelClasses}>
+              Verify a download client's completion verdict on the filesystem
+            </span>
+          </label>
+          <p className={hintClasses}>
+            When a configured download client (Settings → Clients) reports a release finished at
+            the exact path lftpweb is watching, re-check the filesystem twice, about 5 seconds
+            apart, and queue the release as soon as nothing has moved — instead of waiting out
+            the full count/age check above. This never takes the client's word alone: a wrong or
+            missing verdict simply falls back to the ordinary gate above, which keeps running
+            underneath it regardless, so it can only make the wait shorter, never less safe.
+            <strong> On by default</strong> — turn this off only if you'd rather every release
+            always wait out the full gate above, however long that takes, even once a download
+            client has already reported it done.
+          </p>
+        </>
+      )}
       {error && <p className="text-sm text-red-600 dark:text-red-400">{error}</p>}
       {saved && !error && (
         <p className="text-sm text-emerald-600 dark:text-emerald-400">Saved.</p>
@@ -853,9 +903,8 @@ export function TransferTab() {
           Extra lftp settings
           <FieldHelp label="Extra lftp settings">
             <p>
-              A rejected line can fail in two different, both confusing, ways. An unrecognised{' '}
-              <code>set</code> key is silently ignored — the line does nothing, with no error
-              anywhere. A recognised key given a value in the wrong format is worse:{' '}
+              An unrecognised <code>set</code> key is refused when you save. A recognised key
+              given a value in the wrong format is not, and fails confusingly:{' '}
               <code>net:reconnect-interval-base</code> takes a bare number, not a duration —{' '}
               <code>5s</code> makes lftp reject that one line with{' '}
               "5s: invalid unsigned number" while the transfer keeps running on its defaults, so
@@ -869,15 +918,18 @@ export function TransferTab() {
           </FieldHelp>
         </h3>
         <p className={hintClasses}>
-          Free text, injected verbatim into every job's rc file (DESIGN.md §9.3) — the escape
-          hatch for anything not exposed as a field above.
+          Added to every job's rc file (DESIGN.md §9.3) — the escape hatch for any lftp setting
+          not exposed as a field above.
         </p>
         <p className={hintClasses}>
-          One lftp command per line, exactly as you would write it in <code>.lftprc</code>:{' '}
-          <code>set &lt;key&gt; &lt;value&gt;;</code>. Quote any value containing spaces. These
-          lines are applied <em>after</em> every setting above, so they override the fields on
-          this page. Note that lftp silently ignores a line it doesn't understand rather than
-          failing — a typo shows up as behaviour that doesn't change, not as an error.
+          One <code>set &lt;key&gt; &lt;value&gt;;</code> line per setting, using the setting's
+          full name; blank lines and <code>#</code> comment lines are fine. Quote any value
+          containing spaces. These lines are applied <em>after</em> every setting above, so they
+          override the fields on this page. Saving refuses anything else — other lftp commands,
+          unknown or abbreviated setting names, a <code>;</code>, <code>&amp;</code>,{' '}
+          <code>|</code> or <code>!</code> inside a value, and settings that could run programs
+          or write files — and names the line. A known setting given a badly formatted value is
+          still only caught by lftp itself (see the help above).
         </p>
         <textarea
           className={`${inputClasses} min-h-24 font-mono`}

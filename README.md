@@ -8,7 +8,7 @@ progress, auto-queue on patterns, and optionally verify, extract, and relocate f
 
 > ## Beta
 >
-> **Version `0.3.1`.** All 9 build phases are built, covered by backend unit and integration
+> **Version `0.4.0`.** All 9 build phases are built, covered by backend unit and integration
 > tests plus a frontend unit suite, and exercised manually through the UI against a real
 > seedbox. This is a **beta** — there is no upgrade path guaranteed between beta releases,
 > and the database schema may still change between them. See
@@ -89,7 +89,9 @@ Every verify outcome, every remote delete, and every delete withheld — with th
   passes (completeness → verify → extract → *arr import when tracked), all with an audited trail
   on the Events page. Extraction stages into `_UNPACK_` and merges into place only on full
   success, is gated on cheap filesystem preconditions first (zero-length head volume, a gap in a
-  multi-volume rar set), and can optionally delete a release's spent archive volumes once they
+  multi-volume rar set), **refuses any archive that contains a symlink, a hardlink, an absolute
+  path or a `..` path component** (the item ends `EXTRACT_FAILED` and nothing is written —
+  extract such an archive by hand), and can optionally delete a release's spent archive volumes once they
   have extracted — off by default
 - **Optional Sonarr/Radarr integration** (`docs/arr-integration-spec.md`, off at every level by
   default): bind a queue to a Sonarr or Radarr instance from Settings → Integrations and lftpweb
@@ -107,6 +109,26 @@ Every verify outcome, every remote delete, and every delete withheld — with th
   (filterable on its own, since that one usually needs a look). Stragglers are cleaned up from
   the app: the delete dialog offers independent **Local** and **Source (seedbox)** scopes, so
   failed or abandoned releases can be cleared from both sides without ever SSHing in
+- **Optional download-client connections — SABnzbd and rTorrent** (`docs/download-client-framework-spec.md`,
+  off at every level by default): add an instance at Settings → Clients and lftpweb reads the
+  process actually doing the downloading, instead of inferring it from bytes appearing on the
+  seedbox or from Sonarr/Radarr's relay of the same answer. What that buys today: a client's
+  in-progress work shows in the **Preflight** box alongside the *arr's view of it, with both
+  source badges on one row and an expand showing each source's own status and size; a paused,
+  half-finished download becomes visible instead of silently never arriving; the Clients row shows
+  a real last-poll outcome, so a working client no longer looks identical to a broken one; and
+  **Transfers → Disk review** scans the client's own base paths over SSH and reports what is on
+  disk but claimed by nobody. The setup flow detects the client's own directories and *verifies
+  each one over SSH* before you accept it (a containerised client reports paths in its own
+  filesystem view, which need not match what lftpweb sees), and a client's categories are read
+  from the client rather than typed. **The section is marked new in the UI** and carries three
+  deliberate limits: **nothing here deletes anything** — Disk review has no delete button and
+  won't until it has been used against real seedboxes for a while; holding back an auto-queue for
+  a release the client says failed **ships off**, pending confirmation of one status mapping
+  against a live SABnzbd (shortening the settle gate on a client's verdict used to share that same
+  off-by-default reasoning, but now re-verifies on the filesystem instead of trusting the verdict
+  outright, so it ships on); and the wire vocabularies of both connectors are still partly
+  guesswork — see "Known gaps"
 - **Transfers is the main section, with Queue and Files tabs** (`/transfers/queue`,
   `/transfers/files` — the old standalone Files nav entry and `/files` both redirect here). The
   Queue tab is **one globally-ordered list, not one section per queue** — admission is entirely
@@ -130,17 +152,99 @@ Every verify outcome, every remote delete, and every delete withheld — with th
 - Credentials encrypted at rest
 - **Authentication is optional and defaults off** (`AUTH_MODE=none`) — turn on a single-user
   password login or trust a reverse proxy's identity header, both from Settings → Auth. See
-  "Locked out?" below before you flip it on.
+  "Locked out?" below before you flip it on, and read "Network exposure" below if you run with
+  auth off.
 - **In-app user documentation**, under **Docs** in the left nav: a quick start walking the real
-  first-run sequence, and a Concepts page covering the thirteen things that actually confuse
+  first-run sequence, and a Concepts page covering the twenty things that actually confuse
   people (the queue being paused, why a row still reads "Awaiting import" instead of Complete,
   what Mark complete/Mark failed does and doesn't do, the settle gate, the removal grace period,
   auto-queue suppression, the difference between Dismiss / Clear events / Reset item tracking,
   the lifecycle icons, `copy` vs `move`, inherit-vs-override on the post-processing toggles, the
-  Sonarr/Radarr icon, why a release sits in Preflight instead of downloading, and what's in a
-  support bundle). Every step links straight to the settings page it describes.
+  Sonarr/Radarr icon, what connecting a download client does and doesn't add, category → queue
+  mapping and "not used here", a client's content-vs-working base paths, Disk review's three
+  piles, the withhold gate that ships off, why a release sits in Preflight instead of
+  downloading, and what's in a support bundle). Every step links straight to the settings page it
+  describes.
   Per-field help popups (`FieldHelp`) are being applied across the settings surface, starting
   with the fields whose wrong answer costs you data
+
+## Recommended seedbox layout
+
+lftpweb doesn't require any particular seedbox layout — a queue's `remote_path` can point
+anywhere. But if you're setting one up from scratch, or deciding whether to change an existing
+one, this is the layout lftpweb's download-client integration is designed against, and the one
+other layouts are worth comparing yourself to rather than treated as equally unremarkable:
+
+- **SABnzbd and rTorrent both drop into one shared completed directory tree**, matching
+  lftpweb's queue remote paths one-for-one — e.g. `/downloads/complete/tv`,
+  `/downloads/complete/movies`. Each of those becomes a queue's `remote_path` directly.
+- **For a category both clients handle — TV, most commonly — they share the same folder.** Not
+  one folder per client. A shared folder is exactly what an *arr already expects when both a
+  usenet and a torrent indexer can grab the same release, and it's what lets one lftpweb queue
+  serve both clients at once instead of needing a second queue and a second remote path per
+  client.
+- **SABnzbd downloads, then extracts into the completed structure.** The extracted files are
+  new files; SABnzbd's own working copy is gone once extraction finishes. The completed folder
+  holds the *only* copy of a SABnzbd release.
+- **rTorrent downloads, then hardlinks its files into the completed folder on completion.** The
+  torrent keeps seeding from its own data directory the whole time; the completed-folder entry
+  is a second link to the same inodes, not a second copy. rTorrent goes on seeding for as long
+  as you let it, entirely independent of whatever lftpweb does with the completed-folder link.
+
+Treat this as the baseline. A setup that departs from it — one folder per client, no
+extraction, no hardlinking — isn't wrong, but it's a deliberate departure worth naming to
+yourself, rather than a default nobody chose.
+
+### Bind each category before a client does anything
+
+**Adding a download client at Settings → Clients does nothing by itself.** Every category it
+reports arrives **recorded excluded** — a newly-observed category defaults to `excluded: true,
+queue_id: null` by design (safety: more than one lftpweb instance can share a seedbox, so an
+unfamiliar category defaults to "not mine" rather than being walked, claimed, or fed into
+Preflight before anyone has said it belongs here — see "Two lftpwebs sharing one seedbox" above
+and finding #16). Until you go to Settings → Clients and, for each category you want lftpweb to
+act on, both **bind it to a queue** and **un-exclude it**, that category contributes nothing at
+all — no Preflight rows, no pause state, no download-client row icon — while the instance's own
+poll status still reads perfectly healthy. See "Preflight progress only updates every ~60s, or a
+client's pause / icon never shows" below for the symptom this produces and how to check for it.
+
+One consequence of this layout is worth knowing before you turn on a `move` queue's source
+delete, because it produces the same setting doing two different things depending on which
+client produced the release. `move` mode's confirmed-import cleanup deletes
+`<queue.remote_path>/<rel_path>` on the seedbox — the completed-folder copy. For a **SABnzbd**
+release, that folder holds the only copy, so the delete reclaims that release's space
+immediately. For an **rTorrent** release, that folder entry is one of two links to the same
+data — deleting it unregisters nothing from rTorrent and frees no space at all; rTorrent goes
+on seeding the exact same bytes from its own data directory until *you* remove the torrent
+there, at which point the space actually comes back. Same queue setting, same "source deleted"
+audit event either way — genuinely different real-world outcomes depending on which client the
+release came from.
+
+### Two lftpwebs sharing one seedbox
+
+**Supported, and newly so — added 2026-08-23, lightly tested.** If one seedbox feeds two
+independent lftpweb installs — one SABnzbd and one rTorrent serving both, but each lftpweb with
+its own Sonarr/Radarr pair and its own subset of the download folders — then **each install
+permanently sees work that isn't its business.** Both clients report everything to both
+lftpwebs. That is the steady state of this topology, not a misconfiguration, and it changes what
+two settings mean:
+
+- **Mark the other install's categories "not used here"** at Settings → Clients. This is not
+  just a way to silence the "none attributable to a queue" warning. It also means *never scanned,
+  never proposed as debris, never inside a delete boundary.* A newly-observed category arrives
+  marked "not used here" by default for exactly this reason — you opt content **in**, rather than
+  discovering too late that you never opted it out.
+- **Add the other install's trees under "Excluded paths"** on the same page when a category
+  can't express it. A category is only ever a proxy for *where content lands*; an excluded path
+  says it directly, and it is the only thing that works for a client whose labels have no
+  relationship to any directory (rTorrent). Where an excluded category can't be resolved to a
+  path, Disk review holds the ambiguous files back from its debris list and shows them in a
+  separate **Unclaimed** pile instead — visible, deliberately not selectable.
+
+**Be honest about the state of this:** the mechanisms exist and are unit-tested, but they have
+not been run against a real two-instance deployment yet. Since nothing in lftpweb deletes
+anything found by Disk review today, the current risk is a wrong *report*, not a wrong deletion —
+but check the piles against what you know is yours before trusting them.
 
 ## Support bundle
 
@@ -311,6 +415,153 @@ and known limitations, recorded in full in `docs/decisions.md` and `prompts/open
   for the standing reason every Settings page in this project carries the same caveat. The item
   drawer also doesn't surface `arr_status` yet; only the Files-row icon and its hover text do.
 
+Gaps specific to the **download-client connections** (SABnzbd / rTorrent), all named rather than
+worked around:
+
+- **Nothing deletes anything.** Disk review finds debris and computes what removing it would
+  reclaim, and then stops — there is no delete button on that page and no delete pipeline behind
+  it. That is the deliberate build order (`DESIGN.md` §17.8): the scan gets looked at against real
+  seeding estates before any code path is allowed to remove. Until then, act on its findings by
+  hand.
+- **Both connectors' wire vocabularies carry unverified guesses.** Every SABnzbd status mapping,
+  field name, endpoint and response shape, and the same for rTorrent's XML-RPC calls, was authored
+  from vendor documentation and — apart from a handful since corrected by live use — has never
+  been confirmed against a real instance. They are enumerated and risk-ranked in
+  `docs/download-client-framework-spec.md` §13.4 (SABnzbd) and §13.6 (rTorrent). **The test suite
+  being green says nothing about these**: the fake SABnzbd and fake rTorrent it runs against encode
+  the same assumptions the connectors do. This has already bitten twice in this project — once for
+  Sonarr's event types, once for SABnzbd accepting an invalid API key — so it is stated plainly
+  rather than treated as unlikely.
+- **The withhold gate ships off and cannot be turned on from the UI at all.** Not auto-queueing a
+  release the client explicitly says failed has **no settings page and no API endpoint** — it
+  exists only as a stored value, so turning it on today means editing the database. Off because
+  it acts on a status mapping not yet confirmed against a live SABnzbd (`Failed`→`FAILED`,
+  §13.4 guess #2). The settle-gate skip (Settings → Transfer, a client's "this finished" verdict
+  shortening the settle wait) used to share this same "off, unverified vocabulary" reasoning, but
+  no longer does: as of 2026-08-29 it re-fingerprints the filesystem before queuing rather than
+  trusting the client's status string outright, so a wrong or missing verdict costs nothing —
+  it now ships **on** by default (`docs/decisions.md`).
+- ~~An excluded, unbound category is currently invisible to every diagnostic.~~ **Closed
+  2026-08-31.** The Preflight box now shows a banner for exactly this case: an enabled
+  download-client instance with *zero* enabled category→queue bindings — "SABnzbd-ultracc:
+  connected, but nothing is bound to a queue yet ... (4 categories observed, all excluded) — bind
+  a category to a queue." Derived from the identical live predicate `source_configured`'s client
+  half already uses, so it can never drift from what actually gates a Preflight row, and it never
+  fires for a client with *some* bindings — that's the two-lftpwebs-sharing-a-seedbox safety
+  boundary (§17.7) working as designed, not a gap. See "Preflight progress only updates every
+  ~60s" below for the symptom this closes and the wire-level check that still applies when a
+  client has *partial* bindings (the one shape this banner deliberately stays silent for).
+- **Cross-seed handling ships unwitnessed.** Deleting one torrent's data breaks the other torrents
+  sharing that save path, so the design detects shared save paths and refuses. It is
+  correct-by-unit-test and has never run against a real cross-seeding setup, because the author's
+  own seedbox doesn't cross-seed.
+- **Disk review's inode key has no device number.** Inode numbers are unique per filesystem, not
+  globally, so base paths spanning two filesystems could in principle collide. Every consequence
+  of a collision errs toward proposing *less* and promising *less* reclaim, which is the right
+  direction, so this is recorded rather than treated as a blocker.
+- **The two-lftpwebs-on-one-seedbox exclusions have not been run against a real two-instance
+  deployment** — see "Two lftpwebs sharing one seedbox" above.
+- **Settings → Clients and the Disk review page have never been rendered in a browser by anyone
+  who built them.** Two separate bugs in this feature turned out to be pure layout problems
+  (content silently clipped rather than scrolled; a control crushed to one character by a
+  competing width class), and jsdom performs no layout at all, so no test in this repo could have
+  caught either. A human with a browser is the only check that exists for these pages.
+- **Settings write access is still powerful.** No setting can run a command in the container any
+  more, but queue paths and the extraction target can point anywhere the container can write,
+  `/config` included. Another reason `none` mode must stay on a trusted network.
+- **DNS-rebinding protection is off until you set `LFTPWEB_ALLOWED_HOSTS`.** Off by default so an
+  upgrade can't lock anyone out; see "Network exposure."
+- **The cross-site checks rely on what the browser sends.** A browser that sends neither
+  `Sec-Fetch-Site` nor `Origin` on a POST (very old browsers) is not protected. Plain-HTTP
+  pages on a non-localhost name may not get `Sec-Fetch-Site` at all (browsers send it only to
+  "potentially trustworthy" URLs), so there the `Origin` check is the protection. With
+  `LFTPWEB_ALLOWED_HOSTS` unset, a WebSocket from a browser that omits `Sec-Fetch-Site` is not
+  refused, even if its `Origin` differs from `Host`; that is only logged.
+- **A stored secret is only sent to the endpoint it was saved for.** Changing a download
+  client's or *arr instance's URL, or the seedbox address, port or username (password auth),
+  requires re-entering the secret; leaving it blank is refused with a 422. Edits that don't move
+  the endpoint (trailing slash, hostname case, explicit default port) still keep the saved secret.
+  Someone with settings write access can still *replace* a secret or point an endpoint at a
+  server they run by supplying a secret, but can no longer recover a saved one that way.
+- **Behind a reverse proxy, set `LFTPWEB_TRUSTED_PROXIES`.** It is off by default so an upgrade
+  changes nothing; without it the session cookie is not marked `Secure` behind a TLS-terminating
+  proxy and every client shares one login rate-limit bucket. See "Network exposure."
+- **The login rate limiter is per client address only, not per username.** A per-username limit
+  would let anyone lock the single admin out by guessing wrong on purpose.
+
+## Network exposure
+
+**Read this before publishing the port to anything you don't fully control.**
+
+- **`none` mode means anyone who can reach the port controls lftpweb completely** — every
+  setting, every queue and every file it can reach, including pointing paths anywhere the
+  container can write. Only use it on a network where every device and every person is trusted.
+  A browser on that network that visits a malicious website counts as a device on it, so "my
+  home LAN" is not automatically safe.
+- **Prefer `password` mode**, or `proxy` mode behind a reverse proxy that authenticates people.
+- **The shipped `docker-compose.yml` publishes the UI on loopback only** (`"127.0.0.1:8087:8087"`),
+  so a fresh install is not reachable from the network until you choose that. To reach it from
+  another machine, either put a reverse proxy in front (the proxy connects to loopback) or widen
+  the `ports:` line. Prefer one specific LAN address over all interfaces:
+
+  ```yaml
+  ports:
+    - "192.168.1.10:8087:8087"   # one specific LAN address (preferred over all interfaces)
+    # - "8087:8087"              # all interfaces: only with `password`/`proxy` auth
+  ```
+
+  Don't publish on all interfaces in `none` mode: anyone who can reach the port has full control.
+- **Set `LFTPWEB_ALLOWED_HOSTS`** to every name and address you open lftpweb by, comma-separated
+  (`lftpweb.example.com,192.168.1.10`; `name:port` limits a name to one port, `*.example.com`
+  matches its subdomains). This stops a malicious website from reaching your instance by
+  re-pointing its own hostname at it (DNS rebinding). Once set, a request for any other name gets
+  a 403 naming the variable; `localhost` and `127.0.0.1` always work. Unset, any name is accepted,
+  and in `none`/`proxy` mode lftpweb logs a warning and shows a banner. Behind a reverse proxy,
+  list the name lftpweb receives in `Host` (the public name if the proxy preserves it, which is
+  also what keeps the live updates' WebSocket working).
+
+  ```yaml
+  environment:
+    LFTPWEB_ALLOWED_HOSTS: "lftpweb.example.com,192.168.1.10"
+  ```
+- **Cross-site requests are refused in every auth mode.** A change made through the API
+  (POST/PUT/PATCH/DELETE) that the browser marks as coming from another site (`Sec-Fetch-Site:
+  cross-site`/`same-site`, or an `Origin` that isn't yours) gets a 403. Nothing is required of
+  scripts or API-key callers, which send neither. The live-updates WebSocket likewise refuses a
+  connection the browser marks as cross-site; with `LFTPWEB_ALLOWED_HOSTS` set it also requires
+  the `Origin` to match.
+- **Behind a reverse proxy, set `LFTPWEB_TRUSTED_PROXIES`** to the proxy's address(es)
+  (comma-separated IPs or CIDRs, e.g. `172.18.0.0/16` for a proxy on the same Docker network).
+  Requests from those peers then have `X-Forwarded-For` and `X-Forwarded-Proto` honoured: the
+  session cookie is marked `Secure` when the original request was https, and the login rate
+  limiter counts each real client separately instead of one shared bucket. Requests from any
+  other peer have the headers ignored, so a client reaching the port directly can't forge them.
+  Unset (the default), nothing changes. `*` trusts every peer and is **unsafe**: anyone who can
+  reach the port can then forge their address. The container healthcheck and
+  `LFTPWEB_ALLOWED_HOSTS` are unaffected, and `proxy` auth mode still judges the connecting
+  proxy, not the forwarded client.
+
+  ```yaml
+  environment:
+    LFTPWEB_TRUSTED_PROXIES: "172.18.0.0/16"
+  ```
+- **`/docs`, `/redoc` and `/openapi.json` require login** in `password` and `proxy` modes, like
+  the API. Changing the password or leaving `password` mode through Settings → Auth asks for the
+  current password.
+- **"Extra lftp settings" accepts only `set` lines.** Settings that could run programs or write
+  files are refused when you save, along with anything that isn't a plain `set <key> <value>`.
+  A value saved by an older version that breaks this is not held against your transfers: its bad
+  lines are skipped, the good ones apply, and a banner says what was ignored.
+- **Never expose lftpweb directly to the internet, in any auth mode.** Put it behind a reverse
+  proxy or tunnel that authenticates people, or a VPN. The limits that remain are listed under
+  "Known gaps."
+- **If an install ever had `none` mode reachable from a network you did not trust**, treat its
+  stored credentials as exposed: rotate the seedbox SSH credential and the SABnzbd, rTorrent,
+  Sonarr and Radarr keys.
+- **Deployments do not auto-update.** Pull the new image after `0.4.0`: earlier images carry an
+  OpenSSH client with a known critical vulnerability, plus file-name quoting and archive
+  extraction weaknesses fixed in this release (see `CHANGELOG.md`).
+
 ## Locked out?
 
 `AUTH_MODE` defaults to `none` — a fresh pull of this image, or an existing install that has
@@ -338,6 +589,38 @@ for any other reason), there are two independent ways back in — no browser nee
 Both routes are exercised by `tests/test_auth_api.py::test_lockout_recovery_env_var_override`
 and `::test_lockout_recovery_delete_user_row`, not just documented here.
 
+## Preflight progress only updates every ~60s, or a client's pause / icon never shows
+
+A live diagnosis on 2026-08-30/31 spent a long session on this before finding the cause: a
+download-client category recorded **excluded** (the default a brand-new category arrives in — see
+"Bind each category before a client does anything" above) contributes **nothing** to Preflight, a
+row's pause state, or its client icon, and yet none of the app's own diagnostics say so — the
+client's own poll status still reads `last_poll_ok: true`, and the "categories unattributed to a
+queue" banner is deliberately silent for an excluded category (that silence is correct for a
+category belonging to a *different* lftpweb instance sharing the same seedbox; it looks identical
+from inside the app when the category is simply this instance's own, not yet configured).
+
+**The symptom:** a release you know a download client grabbed sits in Preflight, its progress
+moves in visible jumps every ~10-60 seconds (the *arr's own poll cadence) instead of continuously,
+the client's pause state (e.g. SABnzbd's global pause) never appears on the row even when you know
+the client is paused, and the download-client icon never appears on the row either.
+
+**The check:** Settings → Clients → open the instance → look at its category list for rows with no
+queue selected and marked excluded. Any category you expect lftpweb to act on needs both a queue
+and to be un-excluded. **As of 2026-08-31, an instance whose *every* category is unbound like this
+now also shows a Preflight banner saying so** ("connected, but nothing is bound to a queue yet"),
+so you no longer have to reach Settings to notice — this section stays for the deeper symptom
+(cadence, pause state, the row icon) and for the *partial*-binding case the banner deliberately
+stays silent for (a client with some bindings and some deliberately excluded categories is the
+two-lftpwebs-sharing-a-seedbox safety boundary working as designed, not this failure).
+
+**The fastest way to confirm which case you're in without opening Settings:** look at the
+Preflight row on the wire (or the API response). A client actually contributing looks like
+`source: "client"`, `contributors: ['arr', 'client']`; a client that isn't — excluded, unbound, or
+simply not grabbing that release — looks like `source: "arr"`, `contributors: []`, even though the
+row's `download_client` field may still name the instance, because that field is the *arr's own
+tooltip fact and says nothing about whether the client is actually contributing.
+
 ## Running it
 
 Requires Docker and a seedbox you can reach over SSH.
@@ -347,7 +630,9 @@ docker compose up -d          # production-shaped
 docker compose -f docker-compose.dev.yml up --build    # local development
 ```
 
-The UI is on **`8087`** (`5187` for the Vite dev server). Configure the host and your path
+The UI is on **`8087`** (`5187` for the Vite dev server). The shipped compose file listens only
+on `127.0.0.1`, so from another machine you need a reverse proxy or to edit the `ports:` line
+(see [Network exposure](#network-exposure)). Configure the host and your path
 queues under **Settings**.
 
 **Once it's up, the rest of the setup guide is in the app**, under **Docs → Quick start** — it
@@ -372,7 +657,7 @@ see `DESIGN.md` §11.2.
 
 ## Design
 
-**[`DESIGN.md`](DESIGN.md)** is the architectural source of truth, in 15 numbered sections.
+**[`DESIGN.md`](DESIGN.md)** is the architectural source of truth, in 17 numbered sections.
 Worth reading §1.3 before anything else, because the whole codebase follows from it:
 
 > **lftp is a transfer engine, not a status API.** Progress is derived from the filesystem —

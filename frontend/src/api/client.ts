@@ -18,9 +18,14 @@ import type {
   BackupListResponse,
   BackupSettingsIn,
   BackupSettingsOut,
+  ClientTypeOut,
   CompleteJobsResponse,
   DeleteItemResponse,
+  DiskReviewScanResponse,
   DismissAllResponse,
+  DownloadClientIn,
+  DownloadClientOut,
+  DownloadClientTestResponse,
   DownloadPrefixSettingsIn,
   DownloadPrefixSettingsOut,
   EffectiveLftpSettingsOut,
@@ -86,8 +91,31 @@ export function setCsrfToken(token: string | null): void {
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
+/** Audit batch C3 (DESIGN.md §8): the backend refuses every mutating `/api/` request that lacks
+ * this header, in every auth mode (`backend/lftpweb/middleware.py.REQUIRED_HEADER`). A browser
+ * won't send a custom header cross-origin without a preflight lftpweb never grants, so its
+ * presence proves the request came from this page. Sent on *every* request, reads included, so
+ * no call site ever has to remember which methods need it.
+ */
+export const REQUIRED_HEADER = 'X-Requested-With'
+export const REQUIRED_HEADER_VALUE = 'lftpweb'
+
+/** The headers every request from this client carries: the required header always, the
+ * password-mode CSRF token on a mutating call whenever one is held, `Content-Type` when there
+ * is a JSON body. The single place request headers are built -- exported for its unit test.
+ */
+export function requestHeaders(method: string, hasJsonBody: boolean): Record<string, string> {
+  const headers: Record<string, string> = { [REQUIRED_HEADER]: REQUIRED_HEADER_VALUE }
+  if (hasJsonBody) headers['Content-Type'] = 'application/json'
+  // Attached whenever we have one, regardless of mode — a no-op in `none`/`proxy` mode (the
+  // backend only checks it for a password-mode session, middleware.py) and required for
+  // every mutating call once a password-mode session exists.
+  if (csrfToken && MUTATING_METHODS.has(method)) headers['X-CSRF-Token'] = csrfToken
+  return headers
+}
+
 async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path)
+  const res = await fetch(path, { headers: requestHeaders('GET', false) })
   if (!res.ok) {
     throw new Error(`${path} responded ${res.status}`)
   }
@@ -95,16 +123,9 @@ async function getJson<T>(path: string): Promise<T> {
 }
 
 async function sendJson<T>(path: string, method: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {}
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
-  // Attached whenever we have one, regardless of mode — a no-op in `none`/`proxy` mode (the
-  // backend only checks it for a password-mode session, middleware.py) and required for
-  // every mutating call once a password-mode session exists.
-  if (csrfToken && MUTATING_METHODS.has(method)) headers['X-CSRF-Token'] = csrfToken
-
   const res = await fetch(path, {
     method,
-    headers: Object.keys(headers).length ? headers : undefined,
+    headers: requestHeaders(method, body !== undefined),
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!res.ok) {
@@ -236,6 +257,59 @@ export function deleteArrInstance(id: number): Promise<void> {
  */
 export function testArrInstance(id: number): Promise<ArrTestResponse> {
   return sendJson<ArrTestResponse>(`/api/settings/arr/${id}/test`, 'POST')
+}
+
+// --- Settings -> Clients (migration 027, docs/download-client-framework-spec.md, stage 1b of
+// #18) -------------------------------------------------------------------------------------
+
+/** The registry's declared connector types (spec §6, §8.1) -- each with its own connection-
+ * form schema, so `ClientsTab.tsx` renders one generic form per connector instead of one
+ * hand-written form per client.
+ */
+export function listClientTypes(): Promise<ClientTypeOut[]> {
+  return getJson<ClientTypeOut[]>('/api/settings/client-types')
+}
+
+export function listClientInstances(): Promise<DownloadClientOut[]> {
+  return getJson<DownloadClientOut[]>('/api/settings/clients')
+}
+
+export function createClientInstance(body: DownloadClientIn): Promise<DownloadClientOut> {
+  return sendJson<DownloadClientOut>('/api/settings/clients', 'POST', body)
+}
+
+/** Every secret key omitted from `body.config` keeps the stored secret unchanged -- the
+ * browser never has the plaintext to send back. See `DownloadClientIn`'s own docstring.
+ */
+export function updateClientInstance(id: number, body: DownloadClientIn): Promise<DownloadClientOut> {
+  return sendJson<DownloadClientOut>(`/api/settings/clients/${id}`, 'PUT', body)
+}
+
+export function deleteClientInstance(id: number): Promise<void> {
+  return sendJson<void>(`/api/settings/clients/${id}`, 'DELETE')
+}
+
+/** The Settings UI's Test button -- never rejects for a reachable-but-erroring instance, or
+ * for an unreachable one; the failure is reported in `message`/`error_class`, the same
+ * "test tells you what's wrong, doesn't throw" shape `ArrTestResponse` already uses. Only a
+ * genuine HTTP/network failure against lftpweb's own API throws here.
+ */
+export function testClientInstance(id: number): Promise<DownloadClientTestResponse> {
+  return sendJson<DownloadClientTestResponse>(`/api/settings/clients/${id}/test`, 'POST')
+}
+
+/** The "new since you last looked" signal's own write side (migration 032, 2026-08-23) --
+ * fired the moment `ClientsTab.tsx` opens an instance for edit, no separate button and no
+ * confirmation. See `DownloadClientOut.categories_acknowledged_at`'s own docstring.
+ */
+export function acknowledgeClientCategories(id: number): Promise<DownloadClientOut> {
+  return sendJson<DownloadClientOut>(`/api/settings/clients/${id}/acknowledge-categories`, 'POST')
+}
+
+// --- The disk review scan (docs/download-client-framework-spec.md §11, stage 4 of #18) -----
+// Manual trigger only (spec §11.3) -- never fired on a page load, only a button click.
+export function runDiskReviewScan(): Promise<DiskReviewScanResponse> {
+  return sendJson<DiskReviewScanResponse>('/api/disk-review/scan', 'POST')
 }
 
 /** *arr poll cadence (2026-08-21, issue #16) -- `core/arrsync.py.ArrSettings.poll_interval_s`
@@ -750,11 +824,9 @@ export function logDownloadUrl(filename: string): string {
  * never guessed client-side, so the two can never drift.
  */
 export async function downloadSupportBundle(body: SupportBundleRequest): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (csrfToken) headers['X-CSRF-Token'] = csrfToken
   const res = await fetch('/api/support-bundle', {
     method: 'POST',
-    headers,
+    headers: requestHeaders('POST', true),
     body: JSON.stringify(body),
   })
   if (!res.ok) {

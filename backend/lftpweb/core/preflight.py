@@ -40,8 +40,30 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-# Widened, not replaced, when a new source lands -- see this module's own docstring.
-PreflightSource = Literal["arr", "settle"]
+# Widened, not replaced, when a new source lands -- see this module's own docstring. `"client"`
+# added 2026-08-23 (`core/clientsync.py`, docs/download-client-framework-spec.md §9) -- a
+# download client polled directly, the third source `api/jobs.py._merge_preflight_rows` now
+# knows about.
+PreflightSource = Literal["arr", "settle", "client"]
+
+
+@dataclass(frozen=True)
+class PreflightContributor:
+    """One upstream's own view of a row, captured before a cross-source merge folds it into the
+    row's own winning field values (2026-08-23, finding #3: "we should show a sonarr AND a SAB
+    icon and have the latest status from SAB" -- `api/jobs.py._merge_client_field_into_arr`).
+    Exactly the display fields `PreflightRow` itself already carries per-source, and nothing
+    else -- provenance, not a grab-bag: no id, no queue position, no control, the same discipline
+    `PreflightRow`'s own docstring states for the row itself. Read-only history of what one
+    source said; never itself re-merged or re-interpreted.
+    """
+
+    source: PreflightSource
+    source_label: str
+    source_kind: str | None
+    status_label: str | None
+    size_bytes: int | None
+    size_remaining_bytes: int | None
 
 
 @dataclass(frozen=True)
@@ -120,6 +142,29 @@ class PreflightRow:
     # `None` together, or neither is; a caller never sees one set without the other.
     wait_scans: int | None
     wait_since: str | None
+    # spec §9.2's merge key, added 2026-08-23 alongside the `"client"` source -- the download
+    # client's own key, which the *arr already hands over as `downloadId` (spec §7.1: "the *arr
+    # already hands us the client's own key"). `None` when a source has nothing of the kind to
+    # report: a settle-gated row (lftpweb *is* the thing fetching it -- there is no separate
+    # download client to key against) or an *arr queue record without one. The one field that
+    # lets `api/jobs.py._merge_preflight_rows` dedupe an *arr row and a download-client row for
+    # the identical release by exact identity (spec §9.2: "this needs no heuristics") rather than
+    # by title-matching -- see that function's own docstring for the per-field precedence rule
+    # this key makes possible. Optional with a default so every existing call site (both
+    # already-shipped sources) needed no change to keep constructing a valid row.
+    download_id: str | None = None
+    # Provenance for a merged row (2026-08-23, finding #3) -- **the first widening of this
+    # dataclass in six tasks**. `()` for every row this module itself ever constructs (an *arr
+    # row, a client row, a settle row): a source only ever reports its own single view, so it
+    # never has a second contributor to name. Populated exclusively by `api/jobs.py.
+    # _merge_client_field_into_arr`, the one place two sources' rows for the identical release
+    # fold into one -- both pre-merge views, `arr_row` then `client_row`, preserved verbatim so
+    # the frontend can render a badge (and, on expand, the raw detail) for *each* contributor
+    # rather than only the one that won the field-level merge (§9.2 specifies precedence, not
+    # provenance display -- see that section's own note on this gap). Deliberately just the six
+    # display fields a badge/detail row needs, not a nested second `PreflightRow` -- provenance,
+    # not a grab-bag, the same restraint this dataclass has held everywhere else.
+    contributors: tuple[PreflightContributor, ...] = ()
 
 
 # Comfortably longer than a poll-driven source's own refresh cadence (the *arr poller's default

@@ -9,7 +9,9 @@ Sections are numbered so feedback can be given by reference (e.g. "§4.3 — no,
 surfaced. **First release cut 2026-08-14: `v0.1.0`, a beta.** This line said "nothing
 implemented yet" until 2026-08-13 and "still pre-release, the first version will be `0.0.1`"
 until the tag existed; §13 is the authoritative record of what is actually built and what is
-still open.
+still open. **§16 and §17 describe two feature sets built *after* the nine phases** — the
+Sonarr/Radarr integration and the download-client connectors — and each says plainly which of
+its own parts exist and which do not.
 
 ---
 
@@ -501,10 +503,14 @@ Nine rules that are easy to get wrong and that want review:
      concrete content was actually here, so a row that leaves both trees carrying either one
      rests at `REMOVED_BOTH` rather than being frozen forever, because the scan loop only
      visits nodes and a row nothing ever visits again is a row frozen on its last reading
-     forever. `REMOTE_ONLY` (nothing was ever fetched) and `EXCLUDED` (never going to be, on
-     purpose) are deliberately left out of that fallback and keep the older "simply drops from
-     the published tree" behavior — see `core/mount_sentinel.py.resolve_vanished`'s own
-     docstring for why widening it to cover them too would be a regression, not a fix.
+     forever. `EXCLUDED` (never going to be, on purpose) is deliberately left out of that fallback.
+     `REMOTE_ONLY` (nothing was ever fetched) is handled by its own branch in the persist sweep
+     (2026-11-27, F3): it rests at `REMOVED_BOTH` too, but **only on a fresh, complete full
+     scan** (`_persist(remote_fresh=True)`: remote listing read this pass, no `scan_warning`,
+     mount healthy). The local-only pass (cached remote tree), a partial scan and a failed scan
+     never resolve it, since none is evidence that something left the seedbox. This is what
+     clears SABnzbd's `_UNPACK_<name>` staging folders after SAB renames them away; nested rows
+     resolve with their parent, each by its own `prev_state`.
 
      **Written every pass regardless, published only until terminal (2026-08-13,
      `prompts/2026-08-13-vanished-rows-should-leave-the-tree.md`).** This whole mechanism exists
@@ -642,6 +648,18 @@ before** — stated plainly (CHANGELOG.md's `### Changed` entry), not left for s
 Still switchable off (`GET`/`PUT /api/settings/settle`, Settings → Transfer) for anyone whose
 seedbox landing path is atomic end to end and would rather not pay the delay at all.
 
+**A download client's own "finished" verdict can shorten this wait to roughly five seconds — by
+re-verifying on the filesystem, not by trusting the client** (2026-08-24, `core/autoqueue.py`'s
+own docstring item 8; reworked 2026-08-29; full detail in §17.8). Once a configured client
+reports a release finished, `AutoQueue` fingerprints the item's remote subtree (the identical
+fingerprint above), waits `settle.CLIENT_RECHECK_INTERVAL_S` (5s), fingerprints it again, and
+queues only on a match — falling straight back to the ordinary `REQUIRED_SETTLE_SCANS`/
+`SETTLE_MIN_AGE_S` gate above on any mismatch or missing information. Gated by `settle.
+SettleSettings.client_skip_enabled`, on by default: unlike a mechanism that trusts a download
+client's own status vocabulary outright, this one verifies before acting on it, so a wrong or
+missing verdict costs nothing — the gate described in this section keeps running underneath it
+regardless.
+
 ---
 
 ## 4. The transfer engine
@@ -662,6 +680,17 @@ lftp -c "
 
 Single files use `pget -c '<REMOTE>' -o '<LOCAL>/'` instead. `-c` (continue) on both makes
 every restart resumable.
+
+**Quoting (audit F1, 2026-11-26).** lftp's command language is not a POSIX shell, and every
+seedbox-derived path reaches it, so `core/lftp.py._lftp_quote` follows lftp's *measured* grammar:
+inside `'...'` a backslash is an escape (double every `\`, write `\'` for a quote). A newline,
+carriage return or NUL has no safe spelling and is **refused** (`UnsafeLftpValueError`), never
+escaped: `core/queue.py._spawn_decision` fails the job `UNSAFE_PATH` before touching the
+filesystem or lftp, and the item is suppressed so auto-queue never retries it (§4.6). The `open`
+URL and the `sftp:connect-program` string are quoted the same way (the connect program is built
+as an argv with `shlex.join`), and the host address is validated so it can never reach `ssh` as
+an option. `tests/test_lftp_quoting.py` proves all of it against the real `lftp` binary; the
+measurements are in `docs/decisions.md`.
 
 Why pipes matter: with stdin not a tty, lftp disables readline. The bracketed-paste escapes
 (upstream #117) and column-driven line wrapping (fork #260, #290) that break SeedSync's
@@ -699,8 +728,9 @@ the captured error text clean.
   against the job's known roots.
 - **Retry only on transient classes**, with exponential backoff, bounded by `max_attempts`
   (default 3): `HOST_UNREACHABLE`, `TLS_ERROR`, `LOCAL_FS_ERROR`, timeouts, connection resets.
-- **Never retry permanent classes.** `AUTH_FAILED`, `PERMISSION_DENIED`, `REMOTE_GONE`, and
-  `DISK_FULL` surface immediately rather than hammering the seedbox or the disk.
+- **Never retry permanent classes.** `AUTH_FAILED`, `PERMISSION_DENIED`, `REMOTE_GONE`,
+  `DISK_FULL`, and `UNSAFE_PATH` (a seedbox name lftp cannot be handed safely — never produced by
+  lftp's output, set before spawn) surface immediately rather than hammering the seedbox or the disk.
 - Attempts exhausted, or a permanent class ⇒ `FAILED`, **and no further automatic attempt from
   any path** (§4.6).
 - Concurrency: the **job queue** is ours, so reordering, priority, and pause-all are trivial.
@@ -1570,6 +1600,30 @@ the settle gate's job (§3.3), one layer earlier. A precondition failure never c
 nothing was attempted and a staging directory implying otherwise would be the same dishonesty
 the `SKIPPED` outcome exists to remove.
 
+**Archives are listed and refused before anything is extracted; each extracts into its own
+directory** (security audit 2026-11-26, F4/F8). The archive is attacker-influenceable input, and
+the extractors are not a containment boundary: `7zz` has no switch to refuse links on extraction,
+and a member written *through* a link planted by an earlier archive happens before any after-the-
+fact check can see it. So every archive is first **listed** (`7zz l -slt`; `unrar lta -v`; a
+compound `.tar.gz`/`.tar.bz2`/`.tar.xz` has its outer layer typed and its inner tar listed from a
+pipe, so the intermediate tar is never written) and **refused outright** — the whole item fails
+`EXTRACT_FAILED`, with the reason and the offending member name (sanitised: it is attacker text),
+and no staging or `_FAILED_` directory — if any member is an absolute path, has a `..` component
+(after normalising `\`, since zip members written on Windows use it), is a symlink, or is a
+hardlink or rar file reference. The check **fails closed**: a listing that cannot be parsed, or a
+record missing a field it relies on, is a refusal, and an archive that cannot be listed at all
+(corrupt, or no password in the list opens it) is never extracted — that case takes the ordinary
+`_FAILED_` path. Refusing link-bearing archives, rather than skipping their links, is deliberate:
+see `docs/decisions.md`. Extraction then gives **each archive its own fresh work directory**
+(inside the `_UNPACK_` staging directory, same filesystem), so no archive can see another's
+output while it runs. After it extracts, that directory is post-checked — `find_escaping_path`,
+plus failure on any symlink at all, any regular file with `st_nlink > 1`, and any special file —
+and only then merged into staging (a later archive's file overwriting an earlier one's, as the
+shared directory with `-y` always did). A failing archive's work directory stays inside the
+`_FAILED_` evidence directory and is never merged. `unrar` additionally runs with `-ol-` (skip
+symlinks); `7zz` 26.06 has no extract-side equivalent (`-snl`/`-snh` are store-side only), so for
+`7zz` the listing refusal and the post-check are the guards.
+
 **Ordering, including the one ordering that is not yet a decision.** The pipeline runs verify →
 (`move` mode's remote delete) → extract → (rename off the download prefix) → staging move. The
 delete sits where it does because verification is its gate and verification has just run; nothing
@@ -1773,9 +1827,10 @@ them distinguishable, because a bind mount that didn't come up has no sentinel i
   writer can leave a small file's row reading a fraction-of-a-second-true `PARTIAL` right as
   its job reaps, and post-processing can relocate the release out of both trees before any
   scan gets the chance to correct it — no rescan can fix it once that happens, because there is
-  no fresh structural reading for a path in neither tree). `REMOTE_ONLY` and `EXCLUDED` — which
-  assert the opposite, that no real content was ever here — are still left exactly as they were,
-  and a suppressed or actively-claimed row never reaches either sweep at all.
+  no fresh structural reading for a path in neither tree). `EXCLUDED` is still left exactly as it was.
+  `REMOTE_ONLY` (no content was ever here) resolves to `REMOVED_BOTH` only when `_persist` is
+  told the remote listing is fresh and complete (`remote_fresh`, true only for a full scan with
+  no `scan_warning`; 2026-11-27, F3), never from the local-only pass's cached tree. A suppressed or actively-claimed row never reaches either sweep at all.
 - **Verification gate.** The rule (revised 2026-08-14, reasoning and residual-risk acceptance
   in `docs/decisions.md`) is **verification must not have failed, not that it must have run.**
   `move` withholds the delete only on `CORRUPT` — real evidence the download is bad. A
@@ -1891,6 +1946,72 @@ about keeping control of an irreversible action:
 - **`proxy`** — trust a configurable identity header (`Remote-User` by default), *only* when
   the request originates from a configured trusted CIDR. Without the CIDR check this mode is
   a bypass, so it is not optional.
+
+**Defences that hold in every mode (audit batch C3, 2026-11-26).** `none` and `proxy` had no
+cross-site protection at all, and settings write was command execution. One raw ASGI middleware
+(`middleware.py.RequestGuardMiddleware`) runs *outside* the auth gate, before any credential is
+looked at:
+
+- **Mutating API requests: refuse only what a browser says is cross-site; require nothing.**
+  For `POST`/`PUT`/`PATCH`/`DELETE` under `/api/`, in every mode: `X-Requested-With` present
+  (the UI always sends it; a cross-site page can't add it without a preflight, and there is no
+  CORS middleware) -> allow; else `Sec-Fetch-Site` present -> `same-origin`/`none` allow,
+  `cross-site`/`same-site` 403; else `Origin` present (an old browser) -> must match `Host`,
+  `X-Forwarded-Host` or the allow-list, else 403 (`Origin: null` included); else (curl, scripts,
+  integrations) allow. Nothing is *required*, so scripts, API-key callers and pre-upgrade tabs
+  (which send `Sec-Fetch-Site: same-origin`) keep working, and a Host-rewriting proxy doesn't
+  matter because the browser computes `Sec-Fetch-Site`. `password` mode's session CSRF token is
+  unchanged from before C3.
+- **Host allow-list** (`LFTPWEB_ALLOWED_HOSTS`, `core/netguard.py`) against DNS rebinding.
+  Unset = any Host, as before, with a startup WARNING and an app-shell banner in `none`/`proxy`
+  mode. Set = any request or WebSocket handshake, on any path, whose Host isn't listed is a 403
+  naming the env var. Entries are `name`, `name:port`, IPs, `[v6]:port`, or `*.example.com`
+  (subdomains only); `localhost`/`127.0.0.1`/`::1` are always allowed (healthcheck, local
+  recovery). An env var, not a setting, for the same reason as `LFTPWEB_AUTH_MODE`.
+- **WebSocket Origin: opt-in comparison.** With `LFTPWEB_ALLOWED_HOSTS` set, a handshake's
+  `Origin` must match its `Host`, `X-Forwarded-Host` or an allow-listed name (else close 4403).
+  Unset, Origin is *not* compared to Host (a Host-rewriting proxy would lose live updates): the
+  handshake is closed 4403 only when `Sec-Fetch-Site` is `cross-site`/`same-site`; with no
+  `Sec-Fetch-Site` it is allowed and an Origin mismatch is logged (WARNING, once per Origin). No
+  `Origin` = a non-browser client, allowed.
+- **Response compression (2026-11-27).** `GZipMiddleware(minimum_size=1000)` is added last in `main.create_app`, i.e. outermost, so it only ever wraps the finished response; `TrustedProxyMiddleware`, `RequestGuardMiddleware`, `SecurityHeadersMiddleware` and `AuthMiddleware` see and answer requests unchanged. Starlette compresses only for `Accept-Encoding: gzip`, passes WebSockets through, and skips responses that already carry `Content-Encoding`, 206s, `text/event-stream`, and zip/gzip/image types (the support-bundle zip).
+- **Small auth/proxy hardening (audit batch C5, 2026-11-27), all non-breaking.**
+  (F11) `/docs`, `/redoc`, `/openapi.json` (and `/docs/oauth2-redirect`) are gated by
+  `AuthMiddleware` exactly like `/api/` (`middleware.DOCS_PATHS`); `RequestGuardMiddleware`
+  (Host allow-list) still wraps them. (F9/F10) `LFTPWEB_TRUSTED_PROXIES` (`config.py`,
+  `netguard.parse_trusted_proxies`): `middleware.TrustedProxyMiddleware`, outermost, delegates to
+  uvicorn's `ProxyHeadersMiddleware` for listed peers (per request, cached per value; unset = pure
+  pass-through). It rewrites `scope["client"]`/`["scheme"]`, which the login limiter key
+  (`api/auth._client_ip`) and the cookie's `Secure` flag read. The socket peer is kept in
+  `scope["lftpweb_peer"]` (`middleware.peer_host`) and `proxy` auth mode keeps judging *that*, so
+  setting the env var cannot change which requests count as "from the proxy". Done in-app, not in
+  the Dockerfile `CMD`, so it is testable and applies to non-Docker runs. (F14)
+  `PUT /api/settings/auth` requires `current_password` (verified by `auth.verify_password`, shared
+  login rate-limit bucket, 422 missing / 401 wrong / 429 blocked) only when `password` is the
+  effective mode and the request replaces the password or leaves `password` mode.
+- **"Extra lftp settings" is no longer verbatim** (§9.3, `core/lftp.py.parse_extra_lftp_settings`):
+  `set <key> <value>` lines only (plus blank/`#` lines), exact full key names from lftp 4.9.3's
+  own list (lftp accepts abbreviations, which defeats any match on typed text), minus settings
+  that run programs, run commands on events, load code, write arbitrary files or echo the
+  credential-bearing `open` line; no `; & | !` in a value; each accepted line re-emitted with the
+  value through `_lftp_quote`. 422 at write; at spawn a stored value's bad lines are **skipped, never held**: only the
+  conforming lines are rendered (`lftp.split_extra_lftp_settings`), the rest are reported through
+  `/api/health.lftp_settings_ignored` and a banner (log: WARNING once per distinct stored value).
+- **`HostIn.address`** is checked at the API with C1's own `lftp.ADDRESS_RE` (422).
+
+**A stored secret is never sent to a changed endpoint (audit batch C4, F6, 2026-11-27).**
+Secrets are write-only and "blank means keep", so editing an endpoint with the secret blank used
+to send the stored secret to the new address. `core/endpoint_identity.py` defines *endpoint
+identity* once: for a URL, scheme + lowercased host + port (scheme default filled in) + embedded
+credentials + path with no trailing slash (+ rTorrent's `rpc_path`); for the seedbox, lowercased
+address + port + username. Where a stored secret would be reused — download-client update and
+test-on-save (`api/settings_clients.py`, also the connector type), *arr instance update
+(`api/settings_arr.py`), seedbox save and the unsaved-form test (`api/settings_host.py`, password
+auth only; key auth sends no secret) — an identity change with no new secret is a 422 naming the
+field, raised before any test, save or connection. Identity unchanged (after normalisation) keeps
+the old behaviour. The standalone `/clients/{id}/test` and `/arr/{id}/test` take no override, so
+they only ever use the stored endpoint. The forms mark the secret required with an inline reason
+(`frontend/src/lib/endpointIdentity.ts`, same normalisation) but never block: the server decides.
 
 Seedbox credentials are encrypted at rest with a key derived from a per-install secret in
 `/config`. Log redaction as described in §4.2.
@@ -2422,7 +2543,7 @@ Some.Release.S03E04.2160p    [downloading]   18 files   62%   4.1 MB/s   ETA 12m
   applies to a real item, for the identical SABnzbd-blank-queue-blip reason — since its own report
   can go briefly missing for reasons unrelated to the underlying fact changing; the settle source
   needs no such hold, since it's recomputed fresh from this same process's own persisted state
-  every successful scan pass, with no external flakiness to smooth over. A record/item that
+  every successful scan pass, with no external flakiness to smooth over. The download-client source (§17) shares the same hold but retires a row at once when the same poll positively reports its `client_id` as `COMPLETED`/`SEEDING`/`FAILED` (SAB history entry, rTorrent seeding); absence alone never retires, so a blank queue response still cannot flicker rows. A record/item that
   matches a real lftpweb item, or gets an active job, is never projected at all, so a release is
   never visible twice at once. **A mount-gated queue is a banner on the box, not rows** — one line
   naming the queue and `core/autoqueue.py.AutoQueue.gated`'s own reason, since the entire queue's
@@ -2597,8 +2718,10 @@ These three numbers multiply silently (§4.5) and seedboxes refuse connections w
 the sliders will happily let you ask for. Warn when the worst case exceeds
 `net:connection-limit`, and show the resulting per-job bandwidth cap next to it.
 
-…plus a free-text **"extra lftp settings"** box injected verbatim into every job's rc file, so
-a power user is never blocked waiting for us to add a checkbox.
+…plus a free-text **"extra lftp settings"** box appended to every job's rc file, so a power
+user is never blocked waiting for us to add a checkbox. Since audit batch C3 it accepts only
+`set <key> <value>` lines with an allowed key and re-emits them rather than passing text
+through (§8).
 
 ---
 
@@ -2737,18 +2860,25 @@ Multi-stage:
 ```
 node:22-alpine        → builds the SPA (static output; base is irrelevant to the artifact)
 python:3.13-alpine    → builder: build-base + any wheels lacking musllinux builds → venv
-python:3.13-alpine    → runtime: venv + lftp, openssh-client, 7zip, su-exec, tini
+python:3.13-alpine    → sevenzip-builder / unrar-builder: 7zz and unrar built from upstream source
+python:3.13-alpine    → runtime: venv + lftp, openssh-client, su-exec, tini, plus 7zz and unrar
+                        (copied from the builders). `apk upgrade` runs first in this stage.
 ```
 
 No compiler in the final image — build tooling stays in the builder stage and only the venv is
 copied forward.
 
-**Archive tooling: two tools, chosen for what each is licensed and able to do.** `7zz` (the
-`7zip` package — 7-Zip proper, not p7zip) covers zip / 7z / tar / gz / bz2 / xz. `unrar`, built
-from RARLAB source in its own builder stage, covers rar / rar5 — Alpine's `7zz` build ships
+**Archive tooling: two tools, both built from upstream source (2026-11-26).** `7zz` (7-Zip
+proper, not p7zip) covers zip / 7z / tar / gz / bz2 / xz and is built from the official
+`ip7z/7zip` GitHub release (pinned sha256) in `sevenzip-builder`; Alpine's `7zip` package is
+no longer used because 3.24 stays at 26.01, which has CVE-2026-14266 (XZ decoder heap overflow,
+fixed in 26.02) on exactly the input this app feeds it. `unrar`, built from RARLAB source in
+`unrar-builder` (pinned sha256; the banner is asserted `UNRAR 7.23`, not a beta), covers rar /
+rar5. Bump procedure: `docs/decisions.md`, 2026-11-26. Before that, Alpine's `7zz` build shipped
 with no RAR codec at all (7-Zip's RAR decoder derives from unRAR source, whose licence Alpine's
 `main` repo won't carry), and no packaged alternative (`unrar`, `unrar-free`, `unar`, `p7zip`)
-exists in Alpine's indexes either. Both tools only ever extract; neither builds nor
+exists in Alpine's indexes either. (An *upstream* 7zz build does contain a RAR decoder, so the
+in-image check lists it; lftpweb still routes rar to `unrar`.) Both tools only ever extract; neither builds nor
 re-compresses an archive, which is what keeps unRAR's own "no RAR-compatible archiver" licence
 restriction out of scope. See `NOTICE` and `docs/decisions.md` for the full licence reasoning
 and the rejected `libarchive-tools` alternative.
@@ -3306,3 +3436,600 @@ states, not one dimmed glyph, and `gone` is independently filterable since it is
 that usually needs a human (`dropped` deliberately is not — it's a transient state, not yet
 actionable). See `docs/arr-integration-spec.md`'s own "UI" section for the full icon-state
 table.
+
+---
+
+## 17. Download-client connectors
+
+Built 2026-08-22/23 across a stage-per-prompt run plus six rounds of corrections driven by live
+use against a real seedbox. Full detail — the two correction lists, the build order, every
+reversal with its cause — lives in
+[`docs/download-client-framework-spec.md`](docs/download-client-framework-spec.md); this section
+is the architectural summary DESIGN.md's own rule requires, not a restatement.
+
+**Where that spec describes an intention and this section describes what runs, this section is
+the one to trust.** The spec is a proposal document with six staged deliverables; **only stages
+0–4 exist. Stage 5 — the delete pipeline — is not built, and nothing in this feature deletes
+anything today** (§17.8).
+
+**The shape of it:** a **connector** is a module that talks to one kind of download client.
+SABnzbd and rTorrent ship; 7–10 are expected. Until this feature existed, lftpweb learned what
+was coming either from bytes appearing on the seedbox or from a Sonarr/Radarr relay of its own
+download client's answer (§16). A connector reads **the process actually doing the work**, which
+removes two polling intervals of lag and one layer of paraphrase. That is the whole payoff, and
+everything below is what it costs to take it safely.
+
+### 17.1 Two vocabularies, not one flat capability list
+
+A capability matrix that mixes **verbs the client can perform** (pause, remove, report free
+space) with **facts a record can carry** (ratio, seed time, tracker hosts) serves neither
+consumer, because the two are consumed differently:
+
+- A missing **operation** disables a **control**. *"Your client can't recheck."*
+- A missing **field** disables a **rule**. *"Your client doesn't report seed time, so a 14-day
+  rule is unavailable."*
+
+So `core/clients/base.py` declares two closed enums — `Operation` (14 members) and `Field` (12)
+— and never free strings. Ten connectors authored against free strings produce ten spellings of
+one idea.
+
+**Two absences from `Operation` are deliberate and should not be re-litigated at connector #6.**
+`add_transfer` is permanently out of scope — lftpweb does not grab, the *arr does, and nothing
+here writes a client's own configuration. `remove_with_data` is out for the reason §17.4 gives.
+
+**Four fields are mandatory and never declared**: `client_id`, `name`, `phase`, `raw_status`.
+Everything else is per-connector. **A connector must never declare a field it cannot populate**
+— a field declared and then returned `None` is worse than one declared absent, because a
+consumer offers a rule that silently never matches. That is enforced rather than trusted:
+`base.py.project_transfer` nulls every undeclared field on the way out of `list_transfers`/
+`list_history`/`get_transfer`, and the registry-wide conformance suite checks it against every
+registered connector.
+
+**The normalized phase vocabulary is nine values** — `queued | downloading | paused | verifying
+| extracting | seeding | completed | failed | unknown` — with the client's own word preserved
+alongside in `raw_status`, the same "narrow projection + `raw`" shape `core/arrclient.py` already
+uses: display shows the client's word, logic reads `phase`. **`unknown` is the safe default and
+`unknown` never blocks anything**, and every connector's `map_phase` must be *total* — it may
+never raise on a status string this codebase has not seen.
+
+### 17.2 The capability declaration is three layers, tri-state, and a transport failure must never degrade it
+
+One static dict is not enough, for two reasons found in the API survey: qBittorrent renamed
+`pause`→`stop` at 5.0, so version detection is a requirement rather than a nicety; and several
+capabilities are properties of the **deployment**, not of the client version. So:
+
+| Layer | What it is | Where it lives |
+|---|---|---|
+| **Static** | What this connector *type* could ever do | A class attribute, so the settings UI can render "if you configured a qBittorrent you'd get…" before any connection exists |
+| **Probed** | Refined at `test_connection` time | Persisted on the instance row (`capabilities_json`, `capabilities_probed_at`), so rendering never has to hit the client |
+| **Runtime-degraded** | A capability that failed *in use* | In-memory per instance, cleared by the next successful probe |
+
+> **The one invariant of the whole layer stack: a transport failure must never degrade a
+> capability.**
+
+An unreachable client, a timeout, a 500 — none of these say anything about what the client
+*supports*. Degrading on them turns one bad network minute into a permanently disabled feature.
+This is §16's "absent is not a verdict" applied to *configuration* rather than to status, and it
+forces a three-way error taxonomy where `core/arrclient.py` deliberately collapses everything
+into one class: `ClientUnreachable` (back off, change nothing), `ClientError` (surface it, change
+nothing), `CapabilityUnavailable` (degrade, write an audit event). **Only the third ever
+degrades** — `base.py.degrade_from_error` is the single place that decision is made, and it is
+the most important five lines in the subsystem.
+
+Support is **tri-state — `native` / `derived` / `none`** — because a boolean lies about the
+middle case, **and a `derived` capability carries a caveat string**. rTorrent has no seed-time
+field; it is derivable from `d.timestamp.finished`, but that measures *wall-clock since
+completion*, so a stopped torrent still accrues. A site rule meaning "actually seeding for 14
+days" cannot be honored faithfully there, and the UI must say so **where the user writes the
+rule** rather than quietly redefining it. Consumers therefore ask two different questions
+(`supports(Field.SEED_TIME_S)` vs `supports(..., accept_derived=True)`).
+
+**A missing capability disables a feature; it never fakes one** — lftpweb does not estimate ratio
+from uploaded bytes and present it as ratio. **And the UI is driven by the declaration, never by
+the client's name**: there is no `if client_type == "rtorrent"` anywhere in this subsystem, which
+is checked by grep and by the conformance suite rather than merely intended. A connector's
+`family` (`usenet` / `torrent`) exists to group the settings picker and pick a default config
+form, and carries **no runtime authority at all** — the moment something reads
+`if family == "torrent": has_labels`, a Deluge without the label plugin is silently broken, which
+is exactly the class of bug the declaration exists to prevent.
+
+That rule has already earned itself twice. The poll-cadence split (§17.8) chooses cheap-vs-
+expensive per instance by reading `Operation.LIST_HISTORY`'s own declaration, not by branching on
+the client type. And the per-client "do you need a category mapping" copy in Settings is computed
+from *observed* attribution counts, never from `client_type` — a hardcoded "usenet doesn't need
+it, torrent does" had already been wrong four times before it was removed.
+
+### 17.3 Advisory only, and it is enforced structurally
+
+> A client may **skip work** (satisfy the settle gate), **withhold work** (block a transfer that
+> would move known-bad bytes), or **explain** (annotate rows, write audit events). It may
+> **never write `item.state`.**
+
+Inherited unchanged from `docs/transfers-redesign-spec.md` §4.1, and — unlike most rules of this
+shape — it is not a matter of discipline. **A connector is handed no database handle.**
+`DownloadClient.__init__` takes connection config and nothing else; it is pure client I/O and it
+*cannot* write `item.state` because it has nothing to write to. Every decision made from a
+connector's output is made by a caller that owns the database, outside the connector boundary.
+**A future change that wants to pass a connection into a connector is this rule being violated,
+and should be read as such rather than accepted as a convenience.**
+
+The companion rule is §16's, restated because this feature is where it gets tested hardest:
+**absent from the client is not a verdict.** Only an *explicit* failure blocks anything. Silence
+means no information, and no information means fall back to today's behavior; an unreachable
+client keeps its last known status and never downgrades a verdict. That is not hypothetical here
+— the amber `dropped` state (§16, v0.2.4) exists because SABnzbd returned a blank queue to
+Sonarr's poll once and eight mid-download items flipped terminal in a single pass.
+
+**Source precedence follows from the same asymmetry.** For a fact both the *arr and the client
+report, **the direct client observation wins — always, not "if newer."** This is deliberately
+*not* a timestamp comparison, because the timestamps to compare do not exist: the *arr never
+tells us when *it* last polled its own client, so lftpweb can only know when it fetched the
+*arr's answer, which measures our own freshness rather than the data's. The client is the origin;
+the *arr is a relay of unknown lag. Three constraints keep that from doing harm — precedence is
+**per-field, never per-record** (a client that reports no ETA must not blank the *arr's
+`timeleft`), it applies **only where the client actually reported**, and an unreachable client
+does not demote its last-known reading to the *arr's.
+
+**Precedence and provenance are two different problems, and conflating them cost a round.** A
+merged row must still *show* both contributors — `core/preflight.py.PreflightRow` carries
+`contributors`, and the box renders one badge per contributor — which is a separate mechanism
+from which value wins per field. When the user reported "Preflight shows Sonarr's status, not
+SAB's," precedence turned out to have been correct all along and untested only because **zero
+client rows were reaching the merge** (§17.5).
+
+### 17.4 Deletion never goes through the client
+
+> **Remove the item in the client, then delete the bytes over SSH, then verify, then log the
+> event. The client is never asked to delete data.**
+
+This is the design's largest simplification, and it deletes work rather than adding it:
+
+- **`remove_with_data` leaves the vocabulary entirely.** `remove` means *unregister, leave the
+  data*, which every surveyed client does natively and honestly.
+- **rTorrent's `erasedata` hook leaves the design entirely.** rTorrent has no remove-with-data
+  primitive; ruTorrent's plugin sequence (`d.custom5.set=1` → `d.delete_tied` → `d.erase`, order
+  load-bearing) only deletes anything because the plugin installs an `event.download.erased`
+  hook. **A bare rTorrent accepts all three calls and deletes nothing, with no error** — and the
+  documented failure modes are worse (silent no-op on a permissions problem; timeout on torrents
+  with 100+ files), both invisible to the caller. A capability that is a property of the user's
+  *plugin configuration* stops existing.
+- **Runtime capability degradation loses most of its job.** Kept for the general case, no longer
+  load-bearing.
+- **lftpweb already deletes on the seedbox reliably.** `core/remote.py.delete_path` issues
+  `rm -rf --` over the pooled connection, refuses empty/root-looking paths, and raises on a
+  nonzero exit — *a real error when it fails*, which is exactly what the hook path cannot offer.
+
+The only remaining capability gate on deletion is the `content_path` **field**. No path, no
+delete.
+
+**The containment check is two-sided, and it exists now even though stage 5 does not.**
+`core/disk_review.py.is_authorized_delete_target(path, base_paths, excluded_paths)` is pure,
+unit-tested, and **currently called by nothing** — a target must sit inside a declared base path
+**and** outside every excluded path. Stage 5's delete sequence must call it rather than re-derive
+containment a second time that can drift from the first.
+
+**Order is client-first on purpose.** Deleting the data first leaves the client watching files
+vanish: it errors, may re-check, and briefly reports a broken torrent. Removing the entry first
+means nothing is watching when the bytes go. The bad window is the inverse — client removed, SSH
+delete failed, so the seed is lost *and* the space is not reclaimed — which is why the review
+scan (§17.6) is its structural backstop rather than merely a convenience.
+
+**Hardlinks are the normal case for torrent content, not an anomaly.** Under the recommended
+layout (README, "Recommended seedbox layout") rTorrent hardlinks into the completed folder and
+keeps seeding from its own directory, so every rTorrent release is two links to one set of
+inodes. Deleting the completed-folder copy frees **zero bytes**; deleting the torrent's data
+alone frees zero bytes; only removing the last link reclaims anything. A divergence check written
+as an anomaly detector would therefore fire on every single rTorrent release. Two consequences
+are first-class requirements rather than polish: **predicted freed space must count a file's
+bytes only when the deletion removes its last link** ("7 selected — 312 GB" is a lie if half of
+it is still linked from a seeding torrent), and **a delete that frees nothing is not necessarily
+a failure** — verification must distinguish *the path is gone* (the real post-condition) from
+*free space moved* (informational, and expected to be zero for a link removal).
+
+**This also settles a question about a feature that already ships.** `move`-mode source deletion
+(§7) removes the completed-folder copy on confirmed *arr import. For a SABnzbd release that is
+the only copy and the space comes back immediately; for an rTorrent release that is one of two
+links, so seeding is unaffected and nothing is reclaimed until the torrent itself goes. Same
+code, same audit event, two genuinely different real-world outcomes — now stated in README rather
+than left to be discovered.
+
+### 17.5 Attribution is path first, category as fallback
+
+A client instance is **site-level, not per-queue** — one SABnzbd serves `ar-tv` and `ar-movies`
+both, and copying the *arr's per-queue binding would mean configuring and polling the same
+SABnzbd twice. So something has to say which of a client's transfers belongs to which queue.
+
+**This took four rounds to get right, and the shape of the mistake is worth keeping.** The
+original answer was a configured **category → queue mapping**, inferred from path arithmetic over
+the client's base paths. That is a *proxy* for the question, and it only ever held for SABnzbd's
+`<base>/<category>` layout. Live use produced the user's own verdict — *"the category is ar-tv
+and the dir for that is ar-tv… this makes zero sense to me"* — because they were being made to
+configure something the filesystem already answers.
+
+**The order that shipped:**
+
+1. **`content_path` matches an enabled queue's `remote_path`** — equality or containment at a
+   component boundary, **never a bare prefix** (`/complete/ar-tv` must not match
+   `/complete/ar-tv-extra`) → that queue. No category mapping consulted, nothing configured.
+2. Otherwise — the configured **category → queue** mapping, if one exists. This is now that
+   mapping's whole remaining job.
+3. Otherwise — **silently omitted**, but *counted* (§17.5's banner, below).
+
+**Path wins on disagreement**, and the mismatch is logged rather than resolved quietly in the
+mapping's favour: the path is where the bytes actually are, a stale category mapping is not, and
+a disagreement is a signal the user's configuration is wrong rather than noise to suppress. The
+containment rule is imported from `core/settle.py`, not forked — one fact about paths, one
+implementation.
+
+**But path attribution does not make the mapping optional for every connector, and the honest
+version of that is narrower than it first looked.** SABnzbd's history `storage` lands inside the
+queue's own folder, so a SAB item needs no category configuration once it has a path. **rTorrent
+reports its own *seeding* directory as `content_path`, not the hardlinked copy** — two different
+trees under the hardlink layout — so an rTorrent transfer's path essentially never matches a
+queue root, and the category mapping remains rTorrent's **only** attribution route. The Settings
+copy states this per-connector, computed from that instance's own observed match rate, rather
+than as a blanket claim.
+
+**Silence is the worst possible outcome for a configured, authenticating, explicitly-enabled
+client, and the original design produced exactly that.** The silent-omission rule is correct for
+the *arr source — an unattributable *arr queue record genuinely is noise, a release for a queue
+lftpweb does not manage — and was inherited here by reflex. The result was two working clients
+producing **zero** Preflight rows and **zero** events between them, with a fully-working instance
+indistinguishable from a broken one and nothing anywhere saying why. Three fixes, **none of them
+a per-poll event** (a 10-second cadence would bury the log, which is why `core/arrsync.py` does
+not emit one either — events mark transitions, not heartbeats):
+
+- **An unattributed-clients banner**, one line per affected client in the mount-gate banner's own
+  shape, naming *which categories* the unattributable items carried and counting "no category at
+  all" as its own separate clause — two different problems with two different fixes, so the copy
+  no longer folds them into one number. It deep-links to that instance's own edit form.
+- **Per-instance poll status on the Clients row** (migration 029) — a status column, not a log
+  entry, written on every poll attempt, wording a rejected credential as that rather than as
+  "unreachable," with `last_success_at` independent so a currently-failing instance that worked
+  yesterday still shows when.
+- **One positive signal**: `client_poll_first_success`, once per instance per process lifetime.
+
+**Anything computed from configuration is re-derived at read time, never cached per poll.** The
+banner caches only the raw per-category breakdown and re-applies a freshly read exclusion set on
+every call — otherwise excluding a category in Settings does not clear the warning until the next
+poll pass happens to run. This is `core/arrsync.py`'s own 2026-08-21 eviction-latency fix,
+applied twice more here; it is a recurring bug shape in this codebase, not a one-off.
+
+**Binding is a prerequisite for every client-derived feature, not a separate toggle per
+feature.** A category that is unbound or recorded excluded (the default a newly-observed category
+arrives in) contributes nothing to attribution, which means it contributes nothing to anything
+downstream of attribution: Preflight freshness (§17's client-as-third-source merge), the
+settle-gate skip, the client's pause state on a row, the row's client icon (§17.9). These are not
+independent features each with their own on/off switch — they all read off the same attributed
+transfer, so an unbound category does not degrade them one at a time, it makes all of them die
+quietly together, at once, with nothing anywhere saying why. A live diagnosis on 2026-08-30/31
+found exactly this: a fully-configured, successfully-polling SABnzbd instance whose categories
+were still all recorded excluded produced zero Preflight rows, no pause state, and no row icon,
+while every diagnostic in the app read healthy — full incident in
+`docs/download-client-framework-spec.md` §8.3's round 7 correction.
+
+**Closed 2026-08-31, round 8.** A fourth Preflight banner, `unbound_clients`
+(`PreflightUnboundClientOut`), fires for exactly the shape round 7 found: an **enabled** client
+instance with **zero** enabled category → queue bindings, derived from the identical live query
+`source_configured`'s own client half already uses (a plain set difference over that query's
+result, never a second hand-written predicate — the one correctness requirement this task's own
+handoff prompt called out by name, with an invariant test in `tests/test_preflight_api.py`
+asserting the two never drift apart). It deliberately does **not** fire for a client with *some*
+bindings, however many of its other categories are excluded — that shape is §17.7's safety
+boundary working as designed (a second lftpweb instance's own categories, permanently excluded on
+this instance, forever), and warning about it would reintroduce, from a different angle, the exact
+permanent-nag failure the unattributed-clients banner was already corrected once to avoid (§17.5's
+round 6 point 5, above). Wording states what's true and what to do — connected, nothing bound, so
+it contributes nothing — and never implies the exclusion default itself was a mistake.
+`docs/download-client-framework-spec.md` §8.3's round 8 correction has the full account.
+
+### 17.6 The disk review scan: four piles, a torrent summary, claimed by inode
+
+lftpweb's Files page shows only its queues' remote paths. A torrent client's seeding folders
+generally sit *outside* those paths entirely, so a seedbox accumulates content lftpweb cannot see
+at all. The scan (Transfers → Disk review, manual trigger only) reconciles three sets over the
+clients' declared base paths: **A** what every client claims, **B** what is actually on disk over
+SSH, **C** what lftpweb itself is using. `B − A − C` is the review list; `A − B` is a missing-seed
+verdict, folded into the per-torrent summary below rather than a separate pile.
+
+**Four piles come out, and only one is actionable — plus a `torrents` summary and a `clients`
+roster that sit alongside the piles rather than being one:**
+
+| Pile | What | Actionable |
+|---|---|---|
+| **Debris** | Unclaimed by any client, unused by lftpweb, in a resolvable path — failed extractions, aborted grabs, and the client-removed-but-SSH-delete-failed window | Selectable, for a delete pipeline that does not exist yet |
+| **Seeding estate** | Claimed by live torrents, accumulating until someone cleans it by hand. Each row carries the claim's own `attribution` (`bound`/`excluded`/`undecided`, migration 031's three-state category) and a `claim_key` joining it to its own row in `torrents` | No — informational, and #21's territory |
+| **Excluded content** *(2026-08-24)* | Under an excluded path, **no claim currently covers it** — the moment §17.7's "latent data-loss path" actually happens, made visible instead of silent | Shown, never selectable, never counted toward a reclaim total |
+| **Unclaimed** | Ownership **genuinely undeterminable** — unclaimed, in a tree where an exclusion cannot be resolved to a path | Shown, but reachable by no control at all |
+
+`torrents` is one row per claim (not per file): the client's own reported figures — `ratio`,
+`uploaded_bytes`, `seed_time_s`, `added_at`, `raw_status`, `phase`, `size_bytes` — passed through
+verbatim (`None`, never a fabricated `0`, whenever the connector's own `CapabilitySet` doesn't
+declare the field — every SABnzbd row's `ratio`/`uploaded_bytes`/`seed_time_s` per
+`USENET_BASELINE`), plus two disk-derived figures the scan alone can answer: `file_count` and a
+link-aware `size_on_disk` (counts an inode once per torrent, but — unlike the debris pile's own
+`freed_bytes` — never requires every link to be present before counting, because "how big is this
+torrent" and "what would deleting it reclaim" are different questions). A claim whose root was
+walked and turned up genuinely empty reports `missing_on_disk: true, file_count: 0` — this
+supersedes the earlier separate "broken seeds" list entirely, including for a claim under an
+excluded path, which can now be reported missing too (visibility, not a containment change). A
+claim whose root was never walked, or one with no `content_path` at all, reports `file_count:
+null` — absent information is not a verdict either way. `clients` is a roster of every enabled
+instance (reachable this pass or not, and why not) carrying its own declared field capabilities,
+so the page can section by client and decide its column set from the declaration rather than from
+`client_type` (§17.2's own rule, applied here too).
+
+**Exclusion is a delete-safety boundary, not a visibility boundary (2026-08-24).** Before this
+date, a claim in an excluded category was dropped before any pile logic ran, and a manually
+excluded path's content was dropped from the walk outright — correct for keeping either out of
+`debris`, wrong for hiding them from the page altogether (the same lesson findings #16/#17 already
+taught twice, applied a third time). Now: a claim retains its files regardless of its category's
+state, so excluded-category content shows in the seeding estate tagged `attribution="excluded"`;
+a manually excluded path with no claim covering it shows in `excluded_content` instead of vanishing.
+**Nothing about what may ever be deleted moves** —
+`core/disk_review.py.is_authorized_delete_target(path, base_paths, excluded_paths)` still receives
+the same resolved excluded-path set and still refuses everything under it, unconditionally, whether
+or not that content is now visible somewhere on the page.
+
+**Three properties of set A are correctness requirements, not niceties, and each is a place the
+obvious implementation quietly destroys data.**
+
+**Set A is a union across clients, never per-client.** SABnzbd and rTorrent share the TV completed
+folder under the recommended layout, so a scan that evaluates one client's claims against a shared
+folder sees *the other client's entire estate as orphaned*. With deletion on the other end of that
+list, this is the single most dangerous mistake available in the feature.
+
+**Claiming is by inode, not by path.** rTorrent's `content_path` is its seeding directory; the
+hardlinked entry in the completed folder is invisible to the client's own API, so path matching
+alone would flag every rTorrent-sourced release in the completed folder as an orphan — the same
+catastrophe by a different route. The SSH walk therefore collects **inode and link count** per
+file (GNU `find -printf`'s `%i`/`%n`, with the stdlib fallback agent supplying both, so there is
+no "BusyBox can't do this" degradation path). A file is claimed if **any** link to its inode is
+claimed, and a candidate is proposed only when **every** link to its inode is itself a candidate.
+One walk answers both this and the link-aware freed-space prediction §17.4 requires.
+
+**A base path with a contributor that did not report this pass proposes nothing at all.** A client
+that did not answer has not told us its releases are unclaimed — it has told us nothing. §17.3's
+rule, applied to the scan.
+
+**Inode numbers are unique per filesystem, not globally, and the shipped key has no device
+component.** `find -printf` offers `%D` and the key should eventually be `(device, inode)`. This
+is named rather than hidden because it is *not* urgent: every consequence of a collision fails
+safe — a false match makes an unclaimed file look claimed (fewer proposals), makes a phantom link
+look unaccounted-for (fewer proposals), and suppresses a last-link case (understated reclaim). All
+three err toward proposing and promising less, which is the correct direction for a feature whose
+next stage deletes things. Fix it with `%D` when convenient; do not treat it as a blocker.
+
+**The scan never deletes. It has no delete button anywhere on it**, and the selection checkboxes
+exist only to drive a link-aware reclaim preview.
+
+### 17.7 Two lftpweb instances on one seedbox — "not used here" is a safety boundary, not a preference
+
+**A deployment shape the entire framework was designed without knowing about**, and the reason a
+whole round of work exists: one seedbox, one SABnzbd, one rTorrent, but **two independent lftpweb
+instances**, each with its own *arr pair and its own subset of the download locations. Both
+lftpwebs see *everything* the clients report, because the clients serve both. **This instance
+permanently sees work that is not its business, by design, forever** — that is the steady state,
+not a misconfiguration to be cleaned up.
+
+Two consequences, and the second is the load-bearing one:
+
+1. **A warning that can never be resolved stops carrying information.** Without an explicit saved
+   state for "belongs to the other instance," the unattributed-clients banner nags permanently
+   about work this instance is correctly ignoring. That is §17.5's silence failure with the
+   opposite sign.
+2. **The scan can propose the other instance's data as debris, and that is a latent data-loss
+   path the moment stage 5 exists.** The other instance's content is protected *only* by set A
+   today — and that protection expires the instant the other instance imports a release and SAB
+   drops it from history, or its torrent is removed. Set C only knows about *this* lftpweb's
+   items. The content then becomes, by the scan's own arithmetic, indistinguishable from debris,
+   and stage 5 would offer to delete another site's data with a correct-looking reclaim figure
+   and no signal anything was wrong.
+
+**So "not used by this instance" had to mean two things — don't warn about it, *and* never scan
+it, never propose it, never let it inside the delete containment boundary.** A flag that only
+silenced a banner would have left the delete path exactly as dangerous while appearing to have
+addressed the problem.
+
+What shipped:
+
+- **A category is three-state, saved explicitly** (migration 031): bound to a queue / explicitly
+  excluded / undecided. Mutually exclusive by construction. **Only "undecided" warns.**
+- **Every observed category is recorded automatically**, from the poller as well as from a manual
+  Test (migration 032, one function so "have I seen this before" is answered in one place) — and
+  **it lands excluded by default**. That reverses an earlier decision deliberately: arriving
+  excluded means the other instance's content is never walked and never inside the containment
+  boundary until a person opts it in, rather than sitting exposed until someone notices.
+  "Undecided" is kept rather than removed because deleting a bound category's queue still
+  produces it (`ON DELETE SET NULL`), and the banner correctly *should* warn about a mapping that
+  just broke.
+- **Excluding by default means a brand-new category could do nothing unnoticed** — handled with a
+  calm "+N new" count on the Clients row, cleared by opening the instance for edit, rather than a
+  second banner. (This project's standing preference is fewer clicks, not more confirmation.)
+- **An excluded *path* is the enforceable primitive** (`download_client_excluded_path`, migration
+  031); an excluded *category* is a convenience that resolves into a path wherever the
+  `<base>/<category>` layout holds. **Category is the wrong exclusion unit on its own** — the
+  other instance's content is identified by where it lands, and a category is only a proxy for
+  that.
+- **Where a category cannot be resolved to a path — fail closed, but per file.** rTorrent's only
+  declared base path is its seeding directory, so its excluded categories resolve to nothing. A
+  **claimed** file is resolved directly off its own transfer's category, which needs no path
+  arithmetic and works for every client; only a genuinely **unclaimed** file under such a root is
+  ambiguous, and it is held back from debris and shown in the unclaimed pile instead. An earlier
+  version of this rule suppressed the client's whole base path and hid legitimate, already-claimed
+  seeding content that was never at risk — *"there are things in there in ar-tv that it doesn't
+  show now."*
+- **Fail-closed means "never act without an explicit gate," not "never display."** Suppressing the
+  ambiguous pile suppressed the feature's most valuable output — content that exists and is never
+  surfaced is indistinguishable from content that is not there, which is §17.5's failure again.
+  The pile is shown, grouped by directory, with a link-aware reclaim figure and plain language
+  saying it is abnormal.
+- **The line that must stay sharp:** a file claimed by an **excluded** category is *known* to
+  belong to the other instance. It is never eligible for `debris` or `unclaimed` — the unclaimed
+  pile is only for ownership that is genuinely *unknown*. **2026-08-24 correction:** it used to
+  also be dropped before any claim/debris logic ran, so it appeared in *no* pile at all — that was
+  right for keeping it out of `unclaimed`, but wrong for hiding it altogether (§17.6's own
+  "exclusion is a delete-safety boundary, not a visibility boundary"). The claim is now retained,
+  so this file shows in the **seeding estate**, tagged `attribution="excluded"` — visible, but
+  structurally unreachable by `debris` or `unclaimed` (claimed is checked before either, in
+  `reconcile()`'s own per-entry order), which is a stronger guarantee than the old one: it no
+  longer depends on remembering to fold the claim's path into a hard-exclusion set before dropping
+  it, because there is no longer anything to drop.
+
+**None of this has been verified against the user's actual two-instance deployment.** It is
+correct by unit test against fixtures the same authors wrote, which §17.8 explains is a weaker
+claim than it sounds.
+
+### 17.8 What is built, and what is not
+
+| Stage | State |
+|---|---|
+| **0** — interface, enums, capability layers, registry, conformance suite | **Built** |
+| **1** — SABnzbd + rTorrent connectors, instance CRUD, declared config forms, test-connection, redacted response capture, Settings → Clients, base-path detect→SSH-verify→confirm | **Built** (migrations 027, 028) |
+| **2** — the poller, client as a third Preflight source, the settle-gate skip | **Built** (migration 029). One toggle, one meaning: the settle-gate skip verifies a client's completion verdict by re-fingerprinting the filesystem (below) rather than trusting it outright, and ships **on** by default |
+| **3** — withhold auto-queue on an explicit client failure verdict, and the cheap-vs-expensive cadence split | **Built.** The withhold gate ships **off**, and has **no API or UI surface at all** — the setting exists only in the database blob |
+| **4** — the disk review scan, four piles plus a torrent summary, review-only | **Built** (migrations 030, 031, 032) |
+| **5** — the delete pipeline, verification, banner | **NOT BUILT.** Nothing in this feature deletes anything |
+
+**Stage 2's poller cadence, refined 2026-08-29
+(`prompts/done/2026-08-29-preflight-poll-freshness.md`), live use: *"when things are in preflight
+we should update from SAB or rtorrent more often."*** Two defects fixed together (full detail,
+`docs/download-client-framework-spec.md` §9.1): the fast-tick merge into `_full_estate` (feeding
+`finished_transfers()`/`failed_transfers()`) had silently stopped reaching rTorrent at all —
+its own `elif cheap_history:` gate excluded every `DERIVED`-history connector, and its phase
+filter had not been widened alongside `settle.FINISHED_TRANSFER_PHASES`'s own `SEEDING` addition
+the day before; and a new `ACTIVE_POLL_INTERVAL_S` (4.0s) now polls an instance's fast, active-only
+call that much more often *while it currently has something in Preflight* — `SLOW_INTERVAL_S`
+untouched, a quiet instance untouched, and the backoff ladder still wins regardless.
+
+**One feature ships off by default and that is not timidity — it is one specific unverified
+assumption.** The withhold gate acts on SABnzbd's history status mapping (`Failed`→`FAILED`),
+which is **vendor-doc-derived and has never been confirmed against a real instance**. Every
+uncertain path — setting off, no client source wired, unreachable client, blank response, a
+queue-side or `UNKNOWN` phase, a near-miss path — falls back to the behavior that existed before
+the stage. Turn it on once the mapping is confirmed, not before.
+
+**The client-shortened settle (2026-08-24, `prompts/2026-08-24-client-shortened-settle.md`;
+reworked 2026-08-29, `prompts/done/2026-08-29-settle-verify-under-existing-toggle.md`;
+`core/autoqueue.py`'s own docstring item 8) — gated by `settle.SettleSettings.
+client_skip_enabled`, on by default.** Once a client reports an item finished (`settle.
+FINISHED_TRANSFER_PHASES` — `COMPLETED` *or* `SEEDING`, not `COMPLETED` alone; see below for
+why), `AutoQueue`'s own background ticker fingerprints the item's remote subtree (the ordinary
+settle gate's own `(file_count, total_bytes, max_mtime)`), waits `settle.
+CLIENT_RECHECK_INTERVAL_S` (5s), fingerprints it again, and queues only if the two match —
+falling back to the ordinary settle gate on any mismatch, unfetchable scan, or missing
+remote-scan capability. It earns "on by default" where the withhold gate above doesn't: it never
+trusts a client's vocabulary alone, so a wrong or missing verdict costs nothing — the ordinary
+≥60s gate simply keeps running underneath it, exactly as it does today.
+
+**One toggle, one meaning now, not two mechanisms.** The 2026-08-24 version of this feature
+shipped this re-fingerprint verify default ON with no toggle of its own, *alongside* an older
+pure time-hold (`settle.CLIENT_COMPLETION_HOLD_S`/`client_completion_ready`) that trusted a
+terminal verdict once it was merely old enough, gated by `client_skip_enabled` but still off by
+default — two overlapping mechanisms for one job, deliberately left unconsolidated (named as a
+gap in `docs/decisions.md` and `README.md`'s "Known gaps" at the time). 2026-08-29 reworked this:
+the user's own words, *"There is a toggle already for Skip the wait on a download client's own
+verdict. This setting should be the one that still does the 5s verify."* The old time-hold path
+is deleted outright, not kept as a degraded fallback, and `client_skip_enabled` now gates the
+re-fingerprint verify directly — there is no code path anywhere in this subsystem that queues on
+a download client's word alone. The toggle's own default flipped to `True` in the same task, on
+the same footing as the mechanism it now gates: it verifies rather than trusts, so the risk the
+old `False` default protected against (a wrong status-mapping guess transferring a half-written
+directory) no longer applies (the user's own call: *"yes, make it on by default since it
+verifies"*).
+
+**Why `SEEDING`, not just `COMPLETED`.** `core/clients/rtorrent.py._classify_token` maps a
+finished, actively-seeding torrent to `SEEDING`, never `COMPLETED` (`complete and is_active`
+reads "seeding"; a torrent stops being active, and so reaches `COMPLETED`, only once it finishes
+seeding entirely — for most setups, "never, until a ratio/time limit or a manual stop"). Before
+2026-08-24, `find_client_completion`/`ClientSyncScheduler.completed_transfers` (renamed
+`finished_transfers`) accepted only `COMPLETED`, which made **both** the settle-gate skip and the
+withhold gate's own self-lift check structurally unreachable for an ordinary seeding rTorrent
+torrent. The fix is in what the gate accepts, not what the connector reports — `SEEDING` stays
+the correct phase for a complete, actively-seeding torrent everywhere else in the product
+(Preflight, the disk review scan); `VERIFYING` (rTorrent's `hashing`, which overrides every other
+flag) stays excluded from the gate either way, since a torrent re-checking its data is not
+known-good regardless of what its `complete`/`is_active` flags said a moment before.
+
+**Polling is split cheap-vs-expensive, not active-vs-everything.** The obvious split
+(`active_only=True` fast, `active_only=False` slow) is drawn on the wrong axis and structurally
+hides terminal verdicts: SABnzbd's queue slots never reach `COMPLETED` at all, and rTorrent's
+`active_only=True` filters it out. The axis that works is whether a connector's `list_history` is
+a real independent call or a re-fetch of the same expensive listing — which
+`Operation.LIST_HISTORY`'s own `native`/`derived` declaration already says, with no client-type
+branch anywhere in the scheduler.
+
+**The highest-value outstanding work on this subsystem is not code — it is two correction lists.**
+Spec §13.4 (SABnzbd, thirteen numbered guesses) and §13.6 (rTorrent, thirteen) enumerate every
+status mapping, field name, endpoint and response shape that was authored from vendor
+documentation and never confirmed against a live instance, ranked by what breaks if the guess is
+wrong. **A green test suite does not touch them**, because `tests/fake_sabnzbd.py` and
+`tests/fake_rtorrent.py` encode the identical assumptions the connectors do — a self-authored
+fixture cannot falsify a self-authored assumption. This repo has been burned by exactly that twice
+already: `IMPORT_EVENT_TYPES = {3}` (§16, two live imports misclassified while every test stayed
+green) and SABnzbd's `mode=version` accepting an invalid API key ([#23](https://github.com/crzykidd/lftpweb/issues/23),
+falsified by a user typing a bad key within hours of shipping). **When correcting any of these
+rows, correct the fixture first and watch the test fail before touching the connector**; a fixture
+edited only to match new code repeats the original mistake exactly.
+
+Named gaps beyond that, none of them hidden: cross-seed detection ships correct-by-unit-test and
+**unwitnessed against a real cross-seeding setup**; the inode key has no device component (§17.6);
+`is_authorized_delete_target` is tested and unused; every layout change in Settings → Clients and
+on the Disk review page is **unverified in a real browser**, because jsdom performs no layout at
+all and two separate bugs in this feature were pure layout problems invisible to every test in the
+repo.
+
+### 17.9 Which client fetched an item — a row icon, persisted forward-only
+
+`core/settle.py.find_client_completion`'s own transfer↔item path match (§17.5's component-boundary
+rule) was computed for the settle-gate skip and thrown away every pass. 2026-08-30
+(`prompts/2026-08-30-downloader-icon-on-rows.md`, migration 033) persists it: `item.
+download_client_id`/`download_client_matched_at`, joined into `JobOut`/`HistoryJobOut` exactly the
+way `item.arr_status` already joins `arr_instance`, drawn as a small `ClientBrandMark` chip on the
+Transfers/History row line, right beside the existing *arr chip.
+
+**Written from `core/clientsync.py.ClientSyncScheduler._update_preflight`, and nowhere else — the
+one call in this subsystem that runs on every successful poll pass regardless of any toggle.**
+`find_client_completion`/`find_client_failure`'s only real callers (`core/autoqueue.py.on_scan`)
+sit behind `SettleSettings.client_skip_enabled` and `WithholdSettings.enabled`, both off for some
+installs; writing attribution from either path would make the icon's mere presence depend on a
+setting that has nothing to do with it — named directly in this task's own handoff prompt as the
+mistake most likely to be made here. `_update_preflight` already computes a queue-level path match
+every pass (§17.5); this task adds an item-level pass over the same `transfers` list, against
+every item under an enabled queue not already attributed to *this* instance, using the identical
+`_client_content_path_matches` component-boundary rule — never a second matching notion. A
+transfer with no `content_path` can identify a queue (via the category mapping) but never a
+specific item, so a category-only transfer writes nothing, silently, the same "no information, no
+write" instinct the rest of this subsystem already follows.
+
+**Forward-only, and deliberately not resolved live.** The alternative — answering "who fetched
+this" at *read* time from the poller's own in-memory transfer cache, instead of persisting it —
+was considered and rejected: SABnzbd and rTorrent both age old jobs out of their own history/queue,
+which would make a History row's icon silently disappear the moment the client forgets a job
+lftpweb still remembers forever. Persisting once means the icon is either right or absent, never
+flickering. Every item downloaded before this migration shipped has no recorded client and never
+will — no backfill guesses one (`docs/decisions.md`).
+
+**`client_instance_kind` selecting the row chip's label is a display switch, not the client-name
+branching §4.4/§5.1 forbid.** That rule governs *behaviour* — which fields a connector supports,
+whether a control is shown, what gets sent over the wire — never which picture (or, here, which
+short text label) a chip draws; `ArrBrandMark`'s own `kind === 'sonarr' ? ... : ...` switch is the
+existing precedent this one follows. **No brand logo**: simple-icons, the CC0 dataset `SonarrLogo`/
+`RadarrLogo` copy path data from verbatim, ships neither a `sabnzbd` nor an `rtorrent` mark
+(checked directly against the dataset for this task) — so the chip is `ArrTextChip`'s own
+text-fallback treatment (`SAB`/`rT`, or a truncated-and-uppercased fallback for an unrecognized
+future kind), never an invented or approximated logo.
+
+**Extended to Preflight and the Files tree, same day** (`prompts/2026-08-30-client-chip-on-files-
+tree.md`) — the user's own follow-up: *"we should show the chip for SAB in all if it was a SAB
+process."* Preflight's `Badge` already drew a per-source badge; this only swaps a client-sourced
+row's label from the instance's free-text name to `clientBrandLabel`'s short form, matching the
+row-line chip (the name survives as hover text). The Files tree had no client field on `FileNode`
+at all — `core/itemview.py.item_view` now joins `item.download_client_id -> download_client.name`/
+`client_type` the same way `core/queue.py` already does for `JobOut`, publishing the identical
+`client_instance_name`/`client_instance_kind` names, and `FileTree.tsx` draws `ClientBrandMark`
+beside `ArrRowChip` in its own resizable column. **Read straight off the node, not threaded as a
+prop the way the *arr chip's `instanceKind` is** — that one has to be, since `FileNode` has no
+*arr *kind* of its own and `FilesPage.tsx` resolves it from the item's queue binding; the
+download-client kind is already a per-item fact on the wire, so there is no resolution step to
+replicate. `docs/decisions.md` records why the two stay different shapes on purpose.

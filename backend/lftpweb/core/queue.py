@@ -76,7 +76,7 @@ def compute_retry_backoff(base_s: float, attempt: int) -> float:
 # same reason (see its module docstring): only retry what we can positively identify as
 # transient, never "everything that isn't in the permanent list."
 PERMANENT_ERROR_CLASSES = frozenset(
-    {"AUTH_FAILED", "PERMISSION_DENIED", "REMOTE_GONE", "DISK_FULL"}
+    {"AUTH_FAILED", "PERMISSION_DENIED", "REMOTE_GONE", "DISK_FULL", "UNSAFE_PATH"}
 )
 
 
@@ -636,6 +636,12 @@ class TransferQueue:
         # flag only exists so the WARNING log line fires once per transition into the held
         # state instead of once per second for as long as it lasts (see `_admit` below).
         self.credentials_need_reentry = False
+
+        # Audit batch C3: a summary of the stored "Extra lftp settings" lines being ignored
+        # (`core/lftp.py.split_extra_lftp_settings`), else `None`. Informational only -- nothing
+        # is held; `/api/health` reports it and the UI shows a banner (`LftpSettingsBanner`).
+        self.lftp_settings_ignored: str | None = None
+        self._lftp_settings_logged: str | None = None
 
         # Pause (this task, 2026-08-20, `prompts/2026-08-20-queue-pause.md`) -- cached
         # in-memory, same shape as `credentials_need_reentry` above, so `_admit`'s gate and
@@ -2837,6 +2843,25 @@ class TransferQueue:
         ]
         await self.metrics.tick(running)
 
+    def _note_ignored_lftp_settings(self, text: str) -> None:
+        _, dropped = lftp.split_extra_lftp_settings(text)
+        if not dropped:
+            self.lftp_settings_ignored = None
+            self._lftp_settings_logged = None
+            return
+        summary = f"{len(dropped)} extra lftp setting line(s) are being ignored: {dropped[0]}"
+        if len(dropped) > 1:
+            summary += f" (and {len(dropped) - 1} more)"
+        self.lftp_settings_ignored = summary
+        if text != self._lftp_settings_logged:
+            self._lftp_settings_logged = text
+            logger.warning(
+                "ignoring %d invalid extra lftp setting line(s); transfers continue without "
+                "them: %s -- fix in Settings -> Transfer",
+                len(dropped),
+                "; ".join(dropped[:3]),
+            )
+
     async def _admit(self) -> None:
         # The pause gate (this task, 2026-08-20) -- a caller-side skip, not a flag threaded
         # into `scheduler.admit()` (see `pause()`'s own docstring for why). Deliberately no log
@@ -2855,6 +2880,14 @@ class TransferQueue:
             return
 
         settings = await load_transfer_settings(self.db)
+
+        # Audit batch C3: a stored "Extra lftp settings" value with lines that fail validation
+        # (saved before validation existed, or restored from an old backup) is NOT a reason to
+        # hold anything: the spawn renders only the conforming lines (`lftp.build_rc_text`) and
+        # the dropped ones are reported here for `/api/health` and a banner. Logged once per
+        # distinct stored value, not once per tick.
+        self._note_ignored_lftp_settings(settings.extra_lftp_settings)
+
         sched_settings = settings.scheduler_settings()
 
         running = [
@@ -3037,6 +3070,15 @@ class TransferQueue:
             )
             mkdir_target = local_parent
 
+        # Refuse a path lftp's command language cannot carry (newline / CR / NUL in a seedbox
+        # name -- DESIGN.md §4.1, audit F1) *before* anything touches the filesystem or lftp.
+        # Permanent: `_fail_job` suppresses the item, so auto-queue never retries it.
+        try:
+            lftp.check_lftp_safe(remote_full, local_full, mkdir_target)
+        except lftp.UnsafeLftpValueError as exc:
+            await self._fail_unsafe_path(decision.job_id, exc)
+            return
+
         # lftp creates directories *within* what it's given (mirror builds the item's own
         # subdirectory tree; pget's sparse-file preallocation happens inside its target's
         # parent) but not the parent chain leading up to it. Found running this against the
@@ -3087,6 +3129,9 @@ class TransferQueue:
 
         try:
             spawned = await lftp.spawn(spec)
+        except lftp.UnsafeLftpValueError as exc:
+            await self._fail_unsafe_path(decision.job_id, exc)
+            return
         except lftp.NoHostKeyPinError as exc:
             logger.warning("job %s: %s", decision.job_id, exc)
             await self._suppress_item(item["id"], reason="permanent_error", state="FAILED")
@@ -3294,6 +3339,11 @@ class TransferQueue:
         await self.db.commit()
         return cursor.lastrowid
 
+    async def _fail_unsafe_path(self, job_id: int, exc: Exception) -> None:
+        """Fail a job whose path/pattern cannot be passed to lftp safely (`UNSAFE_PATH`)."""
+        logger.warning("job %s refused before spawn: %s", job_id, exc)
+        await self._fail_job(job_id, error_class="UNSAFE_PATH", detail=str(exc))
+
     async def _fail_job(self, job_id: int, *, error_class: str, detail: str) -> None:
         """Mark a job failed without retrying it (DESIGN.md §4.3, §4.6).
 
@@ -3462,6 +3512,14 @@ class TransferQueue:
         it as the queued-row fallback -- the identical shape `_job_out`'s own `bytes_total`
         fallback to `item.remote_size` already established for the same "queued, never spawned"
         gap.
+
+        **2026-08-30** (prompts/2026-08-30-downloader-icon-on-rows.md, migration 033): also joins
+        `download_client.name AS client_instance_name`/`client_type AS client_instance_kind` via
+        `item.download_client_id` -- the identical `LEFT JOIN` shape `arr_instance` above already
+        uses (most items have no recorded client, migration 033's own "forward-only, everything OFF
+        until the poller actually matches something" default). `client_instance_kind` is a display
+        switch only (`components/LifecycleIcons.tsx.ClientBrandMark`'s own comment on why that's
+        allowed) -- never a capability lookup.
         """
         cursor = await self.db.execute(
             "SELECT job.*, item.rel_path, item.is_dir, item.queue_id, item.remote_size, "
@@ -3472,11 +3530,14 @@ class TransferQueue:
             f"       {self._in_flight_select()}, "
             "       path_queue.name AS queue_name, path_queue.short_name AS queue_short_name, "
             "       arr_instance.name AS arr_instance_name, "
-            "       arr_instance.kind AS arr_instance_kind "
+            "       arr_instance.kind AS arr_instance_kind, "
+            "       download_client.name AS client_instance_name, "
+            "       download_client.client_type AS client_instance_kind "
             "FROM job "
             "JOIN item ON item.id = job.item_id "
             "JOIN path_queue ON path_queue.id = item.queue_id "
             "LEFT JOIN arr_instance ON arr_instance.id = path_queue.arr_instance_id "
+            "LEFT JOIN download_client ON download_client.id = item.download_client_id "
             "WHERE job.state IN ('queued','running') "
             "   OR (job.state IN ('failed','cancelled','succeeded') "
             "       AND job.dismissed_at IS NULL "
@@ -3552,6 +3613,10 @@ class TransferQueue:
         than by two rules that happen to agree today. The count query grew the same
         `path_queue`/`arr_instance` joins the page query already had, purely so that one
         expression can be evaluated identically in both.
+
+        **2026-08-30** (migration 033): the page query also joins `download_client` via
+        `item.download_client_id`, the identical shape `list_jobs`'s own docstring documents --
+        not the count query, which never selects the two columns this join exists for.
         """
         in_flight = self._postprocess_in_flight_ids()
         where = [
@@ -3588,11 +3653,14 @@ class TransferQueue:
             f"       {self._in_flight_select()}, "
             "       path_queue.name AS queue_name, path_queue.short_name AS queue_short_name, "
             "       arr_instance.name AS arr_instance_name, "
-            "       arr_instance.kind AS arr_instance_kind "
+            "       arr_instance.kind AS arr_instance_kind, "
+            "       download_client.name AS client_instance_name, "
+            "       download_client.client_type AS client_instance_kind "
             "FROM job "
             "JOIN item ON item.id = job.item_id "
             "JOIN path_queue ON path_queue.id = item.queue_id "
             "LEFT JOIN arr_instance ON arr_instance.id = path_queue.arr_instance_id "
+            "LEFT JOIN download_client ON download_client.id = item.download_client_id "
             f"WHERE {where_sql} "
             "ORDER BY COALESCE(job.finished_at, job.queued_at) DESC, job.id DESC "
             "LIMIT ? OFFSET ?",
