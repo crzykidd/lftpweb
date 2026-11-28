@@ -13,12 +13,6 @@ smaller.
 Skeleton for the next roll:
 ## [Unreleased]
 
-### Fixed
-
-- Files no longer lists things that disappeared from the seedbox before they were downloaded,
-  such as SABnzbd's temporary `_UNPACK_` folders. Existing leftovers clear on the next full
-  scan; a failed, partial or between-scans pass never clears anything.
-
 ### Added
 ### Changed
 ### Fixed
@@ -28,6 +22,16 @@ Skeleton for the next roll:
 -->
 
 ## [Unreleased]
+
+### Added
+
+### Changed
+
+### Fixed
+
+### Security
+
+## [0.4.0] — 2026-11-28
 
 ### Added
 
@@ -89,9 +93,19 @@ Skeleton for the next roll:
   (for example one starting with `-` or containing a space), instead of failing at transfer time.
 
 ### Fixed
-#- Pages no longer pause for several seconds every few seconds on installs with many torrents:
-  matching downloads to items is now indexed.
-## Security
+
+- **A finished download no longer lingers on the Preflight box.** When SABnzbd moves a release to
+  history as completed or failed, or rTorrent reports a torrent as seeding, its Preflight row now
+  disappears on that poll instead of showing a stale "Extracting" or "downloading" status for up
+  to 2.5 minutes. A blank or failed response from the client still holds rows, as before, so the
+  list does not flicker.
+- **Files no longer lists things that disappeared from the seedbox before they were downloaded**,
+  such as SABnzbd's temporary `_UNPACK_` folders. Existing leftovers clear on the next full
+  scan; a failed, partial or between-scans pass never clears anything.
+- **Pages no longer pause for several seconds every few seconds on installs with many torrents.**
+  Matching download-client transfers to items is now indexed instead of compared pairwise.
+
+### Security
 
 - **Upgrade note: this release fixes security issues. Pull the new image** (deployments do not
   auto-update). **No configuration change is required**: every hardening item below either
@@ -296,11 +310,6 @@ Skeleton for the next roll:
 
 ### Fixed
 
-- **A finished download no longer lingers on the Preflight box.** When SABnzbd moves a release to
-  history as completed or failed, or rTorrent reports a torrent as seeding, its Preflight row now
-  disappears on that poll instead of showing a stale "Extracting" or "downloading" status for up
-  to 2.5 minutes. A blank or failed response from the client still holds rows, as before, so the
-  list does not flicker.
 - **The *arr poll-interval control was unlabeled and unexplained.** A user who had asked for the
   setting and knew it had shipped went looking on Settings → Integrations and could not find it.
   The card was headed "Poll cadence" — internal vocabulary that named neither Sonarr nor Radarr,
