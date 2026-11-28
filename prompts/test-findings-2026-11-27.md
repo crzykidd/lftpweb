@@ -98,6 +98,16 @@ Status key: **open**, **prompted**, **done**.
   - Check this doesn't fire on a partial or failed remote scan. The existing partial-scan
     guard must apply.
 
+### Verified on the test system, 2026-11-28 (build `c614a26`)
+
+- **F4:** asyncio debug now reports the poller step at 0.18–0.26 s, down from 4.2–5.7 s. That
+  figure is inflated by debug mode. 100 `/api/health` samples: median 0.035 s, max 0.29 s, none
+  over 1 s, down from nine samples at 4.3–5.5 s.
+- **F3:** `REMOTE_ONLY` went from 510 rows to 1, matching the seedbox's one entry, and no
+  `_UNPACK_` ghosts remain. The ghosts became `REMOVED_BOTH` tombstones, so `/api/files` didn't
+  shrink: there are 3,021 tombstones, 3.17 MB raw and 129 KB gzipped. Shrinking it is the F2
+  hide/prune decision.
+
 ### F2 follow-up: what the 3,017 rows actually are
 
 The rows include every file inside a release folder (nested rows), not only releases.
