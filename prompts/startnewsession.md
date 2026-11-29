@@ -18,11 +18,10 @@ and optionally verifies / extracts / relocates finished items.
 
 - **Stack:** Python 3.13 / FastAPI / SQLite / asyncssh backend; React + TypeScript + Vite +
   Tailwind frontend; one Alpine container; lftp for transfers.
-- **Current released version: `0.3.1`** (2026-08-22). **`dev` carries a large unreleased body of
-  work — the download-client connector framework — and the next release is `0.4.0`**, decided by
-  the user 2026-08-23 on the grounds that SABnzbd/rTorrent queue visibility is a substantial
-  feature set (a departure from this project's usual sequential-patch preference; see "Where we
-  are"). Version lives in `backend/lftpweb/__init__.py`, **bare, no `v`**; the `v` prefix appears
+- **Current released version: `0.4.0`** (2026-11-28): the download-client connector framework
+  (#18) plus the 2026-11-26/27 security pass and test-round fixes. Released as `0.4.0`, not
+  `0.3.2`, by the user's explicit decision on 2026-08-23. The connector framework is a big
+  enough feature set to justify the minor bump, so don't "correct" it. Version lives in `backend/lftpweb/__init__.py`, **bare, no `v`**; the `v` prefix appears
   in exactly one place, the git tag and matching GitHub release name.
 - **Licence: AGPL-3.0** (`LICENSE`). Bundled third-party programs in the image — lftp, OpenSSH,
   7-Zip, su-exec, tini — are aggregated, not linked, and are recorded in `NOTICE`.
@@ -105,7 +104,62 @@ than a first. Two things that bit the first time and will bit again:
 
 ## Where we are
 
-### 🔒 2026-11-26 security pass (audit + three fix batches on `dev`)
+### 🚀 v0.4.0 released 2026-11-28: the connector framework, the security pass, the test round
+
+**The release itself:**
+- **PR #24** (`dev` → `main`, merge commit `54d9ae7`), tag **`v0.4.0`**.
+- The release notes are the `[0.4.0]` CHANGELOG section verbatim, about 12.7 k characters.
+- The release event published `:latest`, `:0.4.0` and `:0`, and the build was green.
+- **Tests at prep:** 2,454 backend tests, 0 skipped. The fake seedboxes were up, so the
+  integration suite genuinely ran.
+- **No changelog archive, by the user's request.** The archive step has now been deferred at
+  every release, so `0.1.x`–`0.3.x` are all still inline.
+
+**What bit this time:**
+- **CodeQL failed the PR with 5 "clear-text logging of sensitive information" alerts.** They are
+  in `core/netguard.py`'s `LFTPWEB_TRUSTED_PROXIES` startup log lines (around lines 259, 273 and
+  276).
+  - **They are false positives.** CodeQL's name heuristic treats any identifier containing
+    "trusted" as a secret, and the logged values are proxy IPs/CIDRs and the env var name.
+  - **The user dismissed them in the GitHub UI as "False positive".** PR-only alerts aren't
+    listed by the code-scanning REST API, so an agent can't dismiss them.
+  - **The rejected alternative** was renaming the `trusted_proxies` config field (keeping the env
+    var name) across about 5 files at release time.
+  - If they reappear on `main`, dismiss them again rather than renaming the field.
+- **Three fix commits had put their CHANGELOG entries in the wrong place.** F1 went into the
+  released `[0.3.1]` section, F3 went inside the skeleton HTML comment, and F4's was mangled and
+  demoted `### Security` to `## Security`. Prep moved all three into `[0.4.0]` → Fixed and
+  checked the `[0.3.1]`-and-older text byte-for-byte against the `v0.3.1` tag.
+  - **Lesson:** when a fix commit edits CHANGELOG, check that the hunk lands under
+    `## [Unreleased]`, below the skeleton comment's `-->`.
+- **The auto-mode permission classifier denied the agent's `gh release create`.** It went
+  through once the user invoked `/release-cut` themselves.
+
+**Open-work queue: the 2026-11-27 test round** (`prompts/test-findings-2026-11-27.md`):
+- **F1 through F4 are done.**
+- F1: Preflight now retires a finished download on a positive terminal signal, and responses are
+  gzipped.
+- F3: vanished `REMOTE_ONLY` `_UNPACK_` ghosts now resolve to `REMOVED_BOTH` on a fresh full scan.
+- F4: client attribution is indexed. The poller had blocked the event loop for about 5 s every
+  11 s; it's now about 0.2 s, and `/api/health` stays under 0.3 s (max over 100 samples).
+- All of these were verified on the test system with build `c614a26` on 2026-11-28.
+- **Still open:**
+  1. **F2, the `REMOVED_BOTH` tombstones.** There are 3,021 of them (about 99% of Files rows), and
+     they still make `/api/files` 3.17 MB raw (129 KB gzipped). Hide them by default (fetch only
+     for the "Removed" filter), prune them after N days, or both. Hide-by-default changes the
+     default view, so it is **the user's decision**. Ask before building, and keep it
+     non-breaking.
+  2. **F2: check whether `FileTree` virtualises its rows.**
+  3. **Find out why rTorrent's settle-gate skip didn't fire for S11E07.** The ordinary 60 s gate
+     queued it instead, which is harmless but unexplained.
+- **The test container still has `PYTHONASYNCIODEBUG=1`** (on docker02), left over from the F4
+  diagnosis. The user should remove it.
+
+**Stage 5's condition 2 can start now (see below).** The clock runs once **production** is on
+`0.4.0` in the two-instance setup. Production doesn't auto-update and is unreachable from here,
+so ask the user whether it has been upgraded.
+
+### 🔒 2026-11-26/27 security pass (all in v0.4.0)
 
 A pre-release security audit produced `private_data/security-audit-2026-11-26.md` (gitignored,
 private, not in the repo; findings F1-F12, fix batches in its §5). Landed on `dev`: `3aa48d6` C1
@@ -113,7 +167,7 @@ private, not in the repo; findings F1-F12, fix batches in its §5). Landed on `d
 (base image refresh, certifi, 7-Zip 26.06 and UnRAR 7.23 from source), `985eed7` C2 (archives
 listed before extraction; links / absolute / `..` members refused). README now has a "Network
 exposure" section and the open items under "Known gaps"; CHANGELOG carries an upgrade note.
-**C3 done (commit pending, `prompts/done/2026-11-26-c3-network-exposure-hardening.md`):**
+**C3 done (`b251d35`, `prompts/done/2026-11-26-c3-network-exposure-hardening.md`):**
 **non-breaking by design** (`prompts/done/2026-11-27-c3-make-non-breaking.md`): mutating `/api/`
 requests are refused only when the browser says cross-site (`Sec-Fetch-Site`, or an `Origin`
 mismatch; `X-Requested-With` always passes; curl/scripts pass; `password` CSRF token unchanged),
@@ -123,10 +177,10 @@ mismatch; `X-Requested-With` always passes; curl/scripts pass; `password` CSRF t
 allow-listed `set` lines and re-emitted (a stored bad line is skipped, never holds transfers,
 reported in `/api/health.lftp_settings_ignored`), `HostIn.address` validated at the API.
 Decisions in `docs/decisions.md` 2026-11-26. Settings write still reaches any writable path via
-queue/extract paths (README Known gaps). **C4 done (commit pending, `prompts/done/2026-11-27-c4-secrets-cannot-be-redirected.md`):** a stored
+queue/extract paths (README Known gaps). **C4 done (`c95d1a9`, `prompts/done/2026-11-27-c4-secrets-cannot-be-redirected.md`):** a stored
 secret is only sent to the endpoint it was saved for - changing a client/*arr URL or the seedbox
 address/port/username (password auth) with the secret blank is a 422, trivial edits normalised away
-(`core/endpoint_identity.py`), non-breaking. **C5 done (commit pending, `prompts/done/2026-11-27-c5-auth-proxy-hardening.md`):** `/docs`,
+(`core/endpoint_identity.py`), non-breaking. **C5 done (`62a0d81`, `prompts/done/2026-11-27-c5-auth-proxy-hardening.md`):** `/docs`,
 `/redoc`, `/openapi.json` behind auth; opt-in `LFTPWEB_TRUSTED_PROXIES` (forwarded client IP and
 scheme from listed peers: `Secure` cookie, per-client login limiter; unset = unchanged);
 `current_password` on `PUT /api/settings/auth` when replacing the password or leaving password
@@ -135,7 +189,7 @@ to time, by the same pinned digest the audit used,
 `ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb`
 (never by tag). The test deployment is LAN-only per the user.
 
-### 👉 THE NEXT SESSION'S JOB: pre-release bug hunting for `0.4.0`
+### ✅ (done 2026-11-27/28, kept for the reasoning) pre-release bug hunting for `0.4.0`
 
 **Not new features.** `dev` carries a large, unreleased body of work (below) that has had six
 rounds of live-use corrections in a single day and has never been through a deliberate
@@ -152,7 +206,7 @@ framework's architectural section) must therefore be committed **before** the re
 not after it. This bit once already at `v0.1.0` and left four false statements in `DESIGN.md`
 that had to be fixed on `dev` afterwards.
 
-### 📦 What is unreleased on `dev`: #18, the download-client connector framework
+### 📦 What v0.4.0 shipped: #18, the download-client connector framework
 
 **Read `DESIGN.md` §17 first for what exists**, then
 `docs/download-client-framework-spec.md` for the full reasoning. The spec is a *proposal*
