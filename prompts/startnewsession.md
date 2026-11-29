@@ -152,8 +152,8 @@ than a first. Two things that bit the first time and will bit again:
   2. **F2: check whether `FileTree` virtualises its rows.**
   3. **Find out why rTorrent's settle-gate skip didn't fire for S11E07.** The ordinary 60 s gate
      queued it instead, which is harmless but unexplained.
-- **The test container still has `PYTHONASYNCIODEBUG=1`** (on docker02), left over from the F4
-  diagnosis. The user should remove it.
+- **The test container is on `:latest` (`0.4.0`, `54d9ae7`) as of 2026-11-29**, with
+  `PYTHONASYNCIODEBUG` removed.
 
 **Stage 5's condition 2 can start now (see below).** The clock runs once **production** is on
 `0.4.0` in the two-instance setup. Production doesn't auto-update and is unreachable from here,
